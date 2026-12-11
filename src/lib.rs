@@ -715,7 +715,7 @@ pub fn llm_ask(prompt: &str, model_override: &str) -> Result<String, String> {
     cofi::provider::chat(&cfg, "", prompt)
 }
 
-pub use crate::sites::{analyze_site, doc_hints, save_site, SitePlan};
+pub use crate::sites::{analyze_site, doc_hints, save_site, save_site_confirmed, SitePlan};
 pub use crate::song::{
     build_create_args, clip_ids, flag_value, json_arg, read_value, song_command,
 };
@@ -1342,6 +1342,11 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         if command.is_empty() {
             return Err("empty command after --".into());
         }
+        let env_names: Vec<String> = args
+            .windows(2)
+            .filter(|w| w[0] == "--env")
+            .map(|w| w[1].split('=').next().unwrap_or(&w[1]).to_string())
+            .collect();
         let mut list = bots();
         let b = list
             .iter_mut()
@@ -1355,6 +1360,7 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             url: None,
             token_env: None,
             auth: "none".into(),
+            env_names,
             ..Default::default()
         });
         save("bots.json", &list)?;
@@ -1402,7 +1408,14 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         );
         let docs_url = args.get(5).map(|s| s.as_str()).unwrap_or("");
         let plan = analyze_site(mcp_url, docs_url);
-        return save_site(bot, name, mcp_url, docs_url, &plan);
+        return save_site_confirmed(
+            bot,
+            name,
+            mcp_url,
+            docs_url,
+            &plan,
+            args.iter().any(|a| a == "--save-anyway"),
+        );
     }
     if args.first().map(|s| s.as_str()) == Some("connect")
         && matches!(
@@ -1696,6 +1709,28 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         );
         save("bots.json", &list)?;
         return Ok(format!("bot package saved: {summary}"));
+    }
+    if args.first().map(|s| s.as_str()) == Some("connect")
+        && args.get(1).map(|s| s.as_str()) == Some("remove")
+    {
+        let bot_name = args
+            .get(2)
+            .ok_or("use: connect remove <bot> <connection>")?;
+        let conn_name = args.get(3).ok_or("missing connection name")?;
+        let mut list = bots();
+        let b = list
+            .iter_mut()
+            .find(|b| &b.name == bot_name)
+            .ok_or_else(|| format!("no bot {bot_name}"))?;
+        let before = b.connections.len();
+        b.connections.retain(|c| &c.name != conn_name);
+        if b.connections.len() == before {
+            return Err(format!("bot {bot_name} has no connection {conn_name}"));
+        }
+        save("bots.json", &list)?;
+        return Ok(format!(
+            "Removed connection {conn_name} from bot {bot_name}."
+        ));
     }
     if args.first().map(|s| s.as_str()) == Some("connect")
         && args.get(1).map(|s| s.as_str()) == Some("presets")
@@ -2179,6 +2214,24 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
+        ["bot", "delete", name, ..] => {
+            let mut list = bots();
+            if !list.iter().any(|b| &b.name == name) {
+                return Err(format!("no bot named {name}"));
+            }
+            list.retain(|b| &b.name != name);
+            save("bots.json", &list)?;
+            let mut routines: Vec<Routine> = load("routines.json");
+            let before = routines.len();
+            routines.retain(|r| &r.bot != name);
+            let removed_routines = before - routines.len();
+            if removed_routines > 0 {
+                save("routines.json", &routines)?;
+            }
+            Ok(format!(
+                "Deleted bot {name} and {removed_routines} routine(s) that belonged to it."
+            ))
+        }
         ["bot", "create", name, ..] => {
             let mut list = bots();
             if list.iter().any(|b| &b.name == name) {
@@ -2463,6 +2516,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn p0_remove_delete_and_site_guard() {
+        let _guard = env_guard();
+        let dir = std::env::temp_dir().join(format!("gcb-p0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("GROK_CONNECT_HOME", &dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("GROK_KB_DIR", &dir);
+        assert!(run_cli(&["bot".into(), "create".into(), "throwaway".into()]).is_ok());
+        assert!(run_cli(&["connect".into(), "add-cofi".into(), "throwaway".into()]).is_ok());
+        // connect remove drops the connection; tools <bot> <conn> then errors
+        let out = run_cli(&[
+            "connect".into(),
+            "remove".into(),
+            "throwaway".into(),
+            "cofi".into(),
+        ])
+        .unwrap();
+        assert!(out.contains("Removed connection cofi"), "{out}");
+        assert!(run_cli(&["tools".into(), "throwaway".into(), "cofi".into()]).is_err());
+        // site guard: unreachable endpoint must not save by default
+        let plan = analyze_site("http://127.0.0.1:9/mcp", "");
+        assert!(
+            !plan.reachable,
+            "plan should be unreachable: {}",
+            plan.report
+        );
+        assert!(save_site("throwaway", "local", "http://127.0.0.1:9/mcp", "", &plan).is_err());
+        assert!(save_site_confirmed(
+            "throwaway",
+            "local",
+            "http://127.0.0.1:9/mcp",
+            "",
+            &plan,
+            true
+        )
+        .is_ok());
+        // bot delete cascades routines
+        assert!(run_cli(&[
+            "routine".into(),
+            "create".into(),
+            "gone".into(),
+            "throwaway".into()
+        ])
+        .is_ok());
+        let out = run_cli(&["bot".into(), "delete".into(), "throwaway".into()]).unwrap();
+        assert!(out.contains("Deleted bot throwaway"), "{out}");
+        assert!(find_bot("throwaway").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn site_builder_hints_and_save() {
         let _guard = env_guard();
         let hints = doc_hints(
@@ -2479,6 +2583,8 @@ mod tests {
             scopes: "api:v0 offline_access".into(),
             report: "test plan".into(),
             kind: "http".into(),
+            reachable: true,
+            guessed: false,
         };
         let out = save_site(
             "multi",

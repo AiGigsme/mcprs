@@ -8,6 +8,20 @@ save, close the app, and it goes about its job. All Rust, local-first,
 no Python needed. (Folder and legacy binary keep the old
 `grok-connect-bot` name so existing LaunchAgents keep working.)
 
+## Download (macOS)
+
+Signed + notarized build: **[MCPrs-1.2.0.zip](https://github.com/AiGigsme/mcprs/releases)** —
+download, unzip, move `MCPrs.app` to Applications, open. No Gatekeeper
+warnings. Other platforms: build from source below.
+
+![MCPrs bot package overview with first-run checklist](docs/screenshots/overview.png)
+
+**Platforms:** macOS is the primary target (Keychain token storage,
+LaunchAgent always-on daemon, OS share/print/email handoffs). Linux and
+Windows build and run the GUI from source; browser sign-in uses
+`xdg-open`/`start`, and the always-on daemon runs as a plain
+`mcprs daemon <bot>` process (no LaunchAgent) under your own supervisor.
+
 ## Open the app
 
 ```bash

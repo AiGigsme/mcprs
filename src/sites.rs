@@ -98,6 +98,11 @@ pub struct SitePlan {
     pub scopes: String,
     pub report: String,
     pub kind: String,
+    /// The MCP endpoint actually answered (any HTTP status). False only
+    /// on transport failure — saving then is almost certainly junk.
+    pub reachable: bool,
+    /// Auth type was guessed (fallback), not learned from the server/docs.
+    pub guessed: bool,
 }
 
 pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
@@ -124,6 +129,8 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
             scopes: String::new(),
             report: lines.join("\n"),
             kind: "stdio".into(),
+            reachable: true,
+            guessed: false,
         };
     }
     let mut lines: Vec<String> = Vec::new();
@@ -152,13 +159,13 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
     // Probe with no login: the answer tells us the login type.
     let probe = ureq::post(mcp_url).set("Accept", "application/json, text/event-stream")
         .send_json(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"grok-connect-bot","version":"0.1.0"}}}));
-    let (auth, scopes, conclusive) = match probe {
+    let (auth, scopes, conclusive, reachable, guessed) = match probe {
         Ok(r) => {
             lines.push(format!(
                 "Probe: the server answered {} with no login, so no login is needed.",
                 r.status()
             ));
-            ("none".to_string(), String::new(), true)
+            ("none".to_string(), String::new(), true, true, false)
         }
         Err(ureq::Error::Status(401, r)) => {
             let www = r.header("WWW-Authenticate").unwrap_or("").to_string();
@@ -167,11 +174,11 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
                 match oauth::discover(mcp_url) {
                     Ok((_, _, _, scopes)) => {
                         lines.push(format!("Login scopes it wants: {scopes}"));
-                        ("oauth".to_string(), scopes, true)
+                        ("oauth".to_string(), scopes, true, true, false)
                     }
                     Err(e) => {
                         lines.push(format!("Login discovery did not finish: {e}. I will save it as OAuth and let login work it out."));
-                        ("oauth".to_string(), String::new(), true)
+                        ("oauth".to_string(), String::new(), true, true, false)
                     }
                 }
             } else {
@@ -179,16 +186,16 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
                     "Probe: it asks for a token (401). Save a token source with login --token-env."
                         .into(),
                 );
-                ("token".to_string(), String::new(), true)
+                ("token".to_string(), String::new(), true, true, false)
             }
         }
         Err(ureq::Error::Status(code, _)) => {
             lines.push(format!("Probe: it answered {code} with no login. I will save it as OAuth and let login or tools confirm."));
-            ("oauth".to_string(), String::new(), false)
+            ("oauth".to_string(), String::new(), false, true, true)
         }
         Err(e) => {
-            lines.push(format!("Probe: could not reach it from here ({e}). I will still save it; tools will confirm on your terminal."));
-            ("oauth".to_string(), String::new(), false)
+            lines.push(format!("Probe: could not reach it from here ({e}). Nothing will be saved unless you confirm saving anyway."));
+            ("oauth".to_string(), String::new(), false, false, true)
         }
     };
     let (mut auth, mut scopes) = (auth, scopes);
@@ -213,6 +220,8 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
         scopes,
         report: lines.join("\n"),
         kind: "http".into(),
+        reachable,
+        guessed,
     }
 }
 
@@ -223,6 +232,26 @@ pub fn save_site(
     docs_url: &str,
     plan: &SitePlan,
 ) -> Result<String, String> {
+    save_site_confirmed(bot_name, name, mcp_url, docs_url, plan, false)
+}
+
+/// Save a site plan. When `allow_unreachable` is false (CLI default),
+/// a plan whose endpoint never answered is refused — saving guesses
+/// creates permanent junk connections. The GUI's explicit
+/// "Save anyway" click and CLI `--save-anyway` pass true.
+pub fn save_site_confirmed(
+    bot_name: &str,
+    name: &str,
+    mcp_url: &str,
+    docs_url: &str,
+    plan: &SitePlan,
+    allow_unreachable: bool,
+) -> Result<String, String> {
+    if !plan.reachable && !allow_unreachable {
+        return Err(format!(
+            "Not saved: {mcp_url} could not be reached, so its login type would be a guess. Fix the URL/network and retry, or confirm saving anyway (CLI: connect build ... --save-anyway; GUI: Save anyway button)."
+        ));
+    }
     let mut list = bots();
     let b = list
         .iter_mut()

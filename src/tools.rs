@@ -86,6 +86,51 @@ pub struct SongItem {
     pub id: String,
     pub title: String,
     pub status: String,
+    pub audio_url: String,
+}
+
+/// Pull a playable URL out of a Suno tool result (library items use
+/// `song_url`; retrieve responses may nest it or use audioUrl).
+pub fn audio_url_from_value(v: &serde_json::Value) -> String {
+    const KEYS: [&str; 6] = [
+        "song_url",
+        "audioUrl",
+        "audio_url",
+        "streamUrl",
+        "stream_url",
+        "url",
+    ];
+    for k in KEYS {
+        if let Some(u) = v.get(k).and_then(|x| x.as_str()) {
+            if u.starts_with("http") {
+                return u.to_string();
+            }
+        }
+    }
+    for nested in ["clip", "item", "song", "data"] {
+        if let Some(inner) = v.get(nested) {
+            let u = audio_url_from_value(inner);
+            if !u.is_empty() {
+                return u;
+            }
+        }
+    }
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            let u = audio_url_from_value(item);
+            if !u.is_empty() {
+                return u;
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn audio_url_from(text: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) => audio_url_from_value(&v),
+        Err(_) => String::new(),
+    }
 }
 
 pub fn parse_library(text: &str) -> Vec<SongItem> {
@@ -117,6 +162,7 @@ pub fn parse_library(text: &str) -> Vec<SongItem> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
+            audio_url: audio_url_from_value(it),
         })
         .filter(|s| !s.id.is_empty())
         .collect()
@@ -140,11 +186,12 @@ mod tests {
     }
     #[test]
     fn library_parse_works() {
-        let text = "{\"items\":[{\"id\":\"a1\",\"title\":\"Robot Song\",\"status\":\"complete\"},{\"id\":\"b2\",\"name\":\"Second\",\"status\":\"streaming\"}]}";
+        let text = "{\"items\":[{\"id\":\"a1\",\"title\":\"Robot Song\",\"status\":\"complete\",\"song_url\":\"https://example.com/a1.mp3\"},{\"id\":\"b2\",\"name\":\"Second\",\"status\":\"streaming\"}]}";
         let songs = parse_library(text);
         assert_eq!(songs.len(), 2);
         assert_eq!(songs[0].title, "Robot Song");
         assert_eq!(songs[1].id, "b2");
+        assert_eq!(songs[0].audio_url, "https://example.com/a1.mp3");
         assert!(parse_library("not json").is_empty());
     }
 }

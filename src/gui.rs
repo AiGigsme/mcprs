@@ -43,6 +43,7 @@ enum JobMsg {
     SiteAnalyzed(String, Option<SiteDraft>),
     LoginDone(String),
     TaskDone(String),
+    SongPlay(String),
 }
 
 #[derive(Clone)]
@@ -51,6 +52,8 @@ struct SiteDraft {
     scopes: String,
     report: String,
     kind: String,
+    reachable: bool,
+    guessed: bool,
 }
 
 struct Job {
@@ -92,6 +95,13 @@ pub struct McprsApp {
     add_auth: String,
     add_token_env: String,
     add_client_id: String,
+    add_env_names: String,
+    editing_conn: String,
+    conn_delete_confirm: String,
+    bot_delete_confirm: bool,
+    models_checked: bool,
+    models_requested: bool,
+    checklist_dismissed: bool,
 
     // tools
     tools_conn: String,
@@ -218,6 +228,13 @@ impl McprsApp {
             add_auth: "oauth".into(),
             add_token_env: String::new(),
             add_client_id: String::new(),
+            add_env_names: String::new(),
+            editing_conn: String::new(),
+            conn_delete_confirm: String::new(),
+            bot_delete_confirm: false,
+            models_checked: false,
+            models_requested: false,
+            checklist_dismissed: false,
             tools_conn: String::new(),
             tools_list: vec![],
             tools_search: String::new(),
@@ -468,20 +485,37 @@ impl McprsApp {
             JobMsg::DaemonStatus(text) => {
                 self.daemon_text = text;
             }
-            JobMsg::Models(res) => match res {
-                Ok(models) => {
-                    self.ollama_models = models;
-                    if let Some(picked) =
-                        grok_shared::provider::pick_chat_model(&self.ollama_models, &self.set_model)
-                    {
-                        if self.set_model.is_empty() {
-                            self.set_model = picked;
-                        }
+            JobMsg::SongPlay(url) => {
+                if url.is_empty() {
+                    self.song_output =
+                        "No playable URL came back for that song (Show shows the raw reply)."
+                            .into();
+                } else {
+                    match open_url_os(&url) {
+                        Ok(()) => self.status = "Opening song in your browser/player…".into(),
+                        Err(e) => self.error = e,
                     }
-                    self.status = format!("{} Ollama model(s) loaded.", self.ollama_models.len());
                 }
-                Err(e) => self.error = e,
-            },
+            }
+            JobMsg::Models(res) => {
+                self.models_checked = true;
+                match res {
+                    Ok(models) => {
+                        self.ollama_models = models;
+                        if let Some(picked) = grok_shared::provider::pick_chat_model(
+                            &self.ollama_models,
+                            &self.set_model,
+                        ) {
+                            if self.set_model.is_empty() {
+                                self.set_model = picked;
+                            }
+                        }
+                        self.status =
+                            format!("{} Ollama model(s) loaded.", self.ollama_models.len());
+                    }
+                    Err(e) => self.error = e,
+                }
+            }
             JobMsg::SiteAnalyzed(report, draft) => {
                 self.site_report = report;
                 self.site_draft = draft;
@@ -543,6 +577,17 @@ impl McprsApp {
 
 impl eframe::App for McprsApp {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
+        if !self.models_requested {
+            self.models_requested = true;
+            if self.set_kind == "ollama" {
+                let host = self.set_host.clone();
+                self.spawn("Checking Ollama models…", move || {
+                    JobMsg::Models(grok_shared::provider::fetch_ollama_models(&host))
+                });
+            } else {
+                self.models_checked = true;
+            }
+        }
         self.poll_job();
         if self.job.is_some() {
             context.request_repaint_after(std::time::Duration::from_millis(200));
@@ -751,6 +796,77 @@ impl McprsApp {
                 return;
             };
             let color = c32_of_hex(&bot_color_hex(&bot));
+            // First-run checklist: the shortest path to a first success.
+            if !self.checklist_dismissed {
+                let step_model = if self.set_kind != "ollama" {
+                    true
+                } else if !self.models_checked {
+                    false
+                } else {
+                    !self.ollama_models.is_empty()
+                };
+                let model_note = if self.set_kind != "ollama" {
+                    "hosted model configured in Settings".to_string()
+                } else if !self.models_checked {
+                    "checking Ollama…".to_string()
+                } else if self.ollama_models.is_empty() {
+                    "no models found — in a terminal: ollama pull qwen3:8b (tool-capable)".to_string()
+                } else {
+                    format!("{} model(s) available — effective: {}", self.ollama_models.len(), self.effective_provider)
+                };
+                let step_conn = bot.connections.iter().any(|c| c.tool_cache.is_some())
+                    || self.conn_tests.values().any(|v| v.starts_with("ok"));
+                let step_task = self.tasks_vec.iter().any(|t| t.status == "done");
+                let all_done = step_model && step_conn && step_task;
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    if all_done {
+                        ui.label(RichText::new("✅ All set — this bot is ready.").strong().color(Color32::from_rgb(120, 220, 150)));
+                        if ui.small_button("Dismiss").clicked() {
+                            self.checklist_dismissed = true;
+                        }
+                    } else {
+                        ui.label(RichText::new("🚀 First-run checklist — shortest path to a first success").strong());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("✓").color(Color32::from_rgb(120, 220, 150)).strong());
+                            ui.vertical(|ui| {
+                                ui.label("Bot package created");
+                                ui.label(RichText::new(&bot.name).small().color(Color32::from_rgb(145, 155, 175)));
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if step_model { "✓" } else { "○" }).color(if step_model { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(145, 155, 175) }).strong());
+                            ui.vertical(|ui| {
+                                ui.label("Model ready");
+                                ui.label(RichText::new(&model_note).small().color(Color32::from_rgb(145, 155, 175)));
+                            });
+                            if !step_model && ui.button("Open Settings").clicked() {
+                                self.screen = Screen::Settings;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if step_conn { "✓" } else { "○" }).color(if step_conn { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(145, 155, 175) }).strong());
+                            ui.vertical(|ui| {
+                                ui.label("Connection tested");
+                                ui.label(RichText::new(if step_conn { "tools cached — Ask/Tools will be instant" } else { "Connections → Popular presets (one click), then Test" }).small().color(Color32::from_rgb(145, 155, 175)));
+                            });
+                            if !step_conn && ui.button("Open Connections").clicked() {
+                                self.screen = Screen::Connections;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if step_task { "✓" } else { "○" }).color(if step_task { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(145, 155, 175) }).strong());
+                            ui.vertical(|ui| {
+                                ui.label("First task drafted (no account needed)");
+                                ui.label(RichText::new(if step_task { "draft saved — share it with ⬆" } else { "Tasks → write a title + instructions → 🤖 Draft it" }).small().color(Color32::from_rgb(145, 155, 175)));
+                            });
+                            if !step_task && ui.button("Open Tasks").clicked() {
+                                self.screen = Screen::Tasks;
+                            }
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+            }
             // Header band in the bot's color.
             egui::Frame::new()
                 .fill(dim(color, 0.22))
@@ -859,6 +975,31 @@ impl McprsApp {
                         let _ = save("bots.json", &list);
                         self.reload_bots();
                         self.status = if paused { "Bot resumed.".into() } else { "Bot paused — daemon will skip its routines.".into() };
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui.button(if self.bot_delete_confirm { "⚠ Sure — delete this bot + its routines?" } else { "Delete bot…" }).clicked() {
+                    if self.bot_delete_confirm {
+                        let name = self.selected_bot.clone();
+                        let mut list = bots();
+                        list.retain(|b| b.name != name);
+                        let _ = save("bots.json", &list);
+                        let mut all_routines: Vec<Routine> = load("routines.json");
+                        all_routines.retain(|r| r.bot != name);
+                        let _ = save("routines.json", &all_routines);
+                        self.selected_bot = list.first().map(|b| b.name.clone()).unwrap_or_default();
+                        self.bot_delete_confirm = false;
+                        self.selected_routine.clear();
+                        self.selected_task.clear();
+                        self.reload_bots();
+                        self.sync_package_editors();
+                        self.reload_tasks();
+                        self.reload_routines();
+                        self.status = format!("Bot {name} deleted (with its routines).");
+                    } else {
+                        self.bot_delete_confirm = true;
                     }
                 }
             });
@@ -1282,6 +1423,41 @@ impl McprsApp {
                             let _ = save("bots.json", &list);
                             self.reload_bots();
                         }
+                        if ui.button("Edit").clicked() {
+                            self.add_name = conn.name.clone();
+                            self.add_kind = conn.kind.clone();
+                            self.add_url = conn.url.clone().unwrap_or_default();
+                            self.add_command = conn.command.join(" ");
+                            self.add_auth = if conn.auth.is_empty() {
+                                "none".into()
+                            } else {
+                                conn.auth.clone()
+                            };
+                            self.add_token_env = conn.token_env.clone().unwrap_or_default();
+                            self.add_client_id = conn.client_id.clone();
+                            self.add_env_names = conn.env_names.join(", ");
+                            self.editing_conn = conn.name.clone();
+                            self.conn_delete_confirm.clear();
+                            self.status = format!("Editing {} — change the form below, then Save changes.", conn.name);
+                        }
+                        let cname_del = conn.name.clone();
+                        if ui.button(if self.conn_delete_confirm == cname_del { "⚠ Sure — delete?" } else { "Delete" }).clicked() {
+                            if self.conn_delete_confirm == cname_del {
+                                let mut list = bots();
+                                if let Some(b) = list.iter_mut().find(|b| b.name == self.selected_bot) {
+                                    b.connections.retain(|c| c.name != cname_del);
+                                }
+                                let _ = save("bots.json", &list);
+                                if self.editing_conn == cname_del {
+                                    self.editing_conn.clear();
+                                }
+                                self.conn_delete_confirm.clear();
+                                self.reload_bots();
+                                self.status = format!("Connection {cname_del} deleted.");
+                            } else {
+                                self.conn_delete_confirm = cname_del;
+                            }
+                        }
                     });
                 });
                 ui.add_space(4.0);
@@ -1335,9 +1511,19 @@ impl McprsApp {
                 if self.add_kind == "stdio" {
                     ui.label("Command:"); ui.add(egui::TextEdit::singleline(&mut self.add_command).desired_width(340.0).hint_text("npx -y some-mcp-server")); ui.end_row();
                 }
+                ui.label("Env var names (stdio):"); ui.add(egui::TextEdit::singleline(&mut self.add_env_names).desired_width(340.0).hint_text("LINKEDIN_CLIENT_ID, LINKEDIN_CLIENT_SECRET")); ui.end_row();
             });
-            if ui.button("＋ Add connection").clicked() {
+            let editing = !self.editing_conn.is_empty();
+            if ui.button(if editing { "💾 Save changes" } else { "＋ Add connection" }).clicked() {
                 self.add_connection();
+            }
+            if editing && ui.button("Cancel edit").clicked() {
+                self.editing_conn.clear();
+                self.add_name.clear();
+                self.add_url.clear();
+                self.add_command.clear();
+                self.add_env_names.clear();
+                self.status = "Edit cancelled.".into();
             }
             ui.label(RichText::new("For an unknown service use ➕ Add a site (MCP url + docs url) — it probes and verifies for you.").small().color(Color32::from_rgb(145, 155, 175)));
         });
@@ -1358,7 +1544,15 @@ impl McprsApp {
             self.error = "bot not found".into();
             return;
         };
-        b.connections.retain(|c| c.name != name);
+        let editing = self.editing_conn.clone();
+        let env_names: Vec<String> = self
+            .add_env_names
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        b.connections
+            .retain(|c| c.name != name && (editing.is_empty() || c.name != editing));
         let conn = match self.add_kind.as_str() {
             "cofi" => Conn {
                 name: name.clone(),
@@ -1380,6 +1574,7 @@ impl McprsApp {
                     name: name.clone(),
                     kind: "stdio".into(),
                     command,
+                    env_names,
                     ..Default::default()
                 }
             }
@@ -1406,8 +1601,12 @@ impl McprsApp {
         b.connections.push(conn);
         match save("bots.json", &list) {
             Ok(()) => {
+                let was_editing = !self.editing_conn.is_empty();
+                self.editing_conn.clear();
+                self.add_env_names.clear();
                 self.status = format!(
-                    "Connection {name} added to {} — press Test.",
+                    "Connection {name} {} to {} — press Test.",
+                    if was_editing { "saved" } else { "added" },
                     self.bot().map(|x| x.title()).unwrap_or_default()
                 );
                 self.reload_bots();
@@ -1707,6 +1906,31 @@ impl McprsApp {
                     ui.label(format!("[{}] {}", s.status, s.id));
                     let id = s.id.clone();
                     let bname = selected_for_songs.clone();
+                    let audio_url = s.audio_url.clone();
+                    if ui.small_button("▶ Play").clicked() {
+                        if !audio_url.is_empty() {
+                            match open_url_os(&audio_url) {
+                                Ok(()) => self.status = "Opening song…".into(),
+                                Err(e) => self.error = e,
+                            }
+                        } else {
+                            let bplay = bname.clone();
+                            let idp = id.clone();
+                            self.spawn("Finding song link…", move || {
+                                let url = match crate::find_bot(&bplay) {
+                                    Ok(b) => {
+                                        let mut held: HashMap<String, crate::mcp::StdioConn> = HashMap::new();
+                                        match crate::call_tool(&b, "suno", "audio-retrieve", &serde_json::json!({"id": idp}), held.get_mut("suno")) {
+                                            Ok(text) => crate::tools::audio_url_from(&text),
+                                            Err(_) => String::new(),
+                                        }
+                                    }
+                                    Err(_) => String::new(),
+                                };
+                                JobMsg::SongPlay(url)
+                            });
+                        }
+                    }
                     if ui.small_button("Show").clicked() {
                         let b2 = bname.clone();
                         self.spawn("Loading song…", move || {
@@ -2327,16 +2551,26 @@ impl McprsApp {
                 let docs = self.site_docs.clone();
                 self.spawn("Probing site + reading docs…", move || {
                     let plan = crate::analyze_site(&mcp_url, &docs);
-                    JobMsg::SiteAnalyzed(plan.report.clone(), Some(SiteDraft { auth: plan.auth, scopes: plan.scopes, report: plan.report, kind: plan.kind }))
+                    JobMsg::SiteAnalyzed(plan.report.clone(), Some(SiteDraft { auth: plan.auth, scopes: plan.scopes, report: plan.report, kind: plan.kind, reachable: plan.reachable, guessed: plan.guessed }))
                 });
             }
             if !self.site_report.is_empty() {
                 ui.separator();
                 ui.label(RichText::new(&self.site_report).monospace().small());
-                if self.site_draft.is_some()
-                    && ui.button(RichText::new("💾 Save connection for this bot").strong()).clicked() {
+                if self.site_draft.is_some() {
+                    let unreachable = self.site_draft.as_ref().map(|d| !d.reachable).unwrap_or(false);
+                    let guessed = self.site_draft.as_ref().map(|d| d.guessed).unwrap_or(false);
+                    let btn_label = if unreachable {
+                        "💾 Save anyway (endpoint unreachable — unverified)"
+                    } else if guessed {
+                        "💾 Save connection (login type guessed — confirm in report)"
+                    } else {
+                        "💾 Save connection for this bot"
+                    };
+                    if ui.button(RichText::new(btn_label).strong()).clicked() {
                         self.save_site_draft();
                     }
+                }
             }
         });
     }
@@ -2355,13 +2589,16 @@ impl McprsApp {
             scopes: draft.scopes.clone(),
             report: draft.report.clone(),
             kind: draft.kind.clone(),
+            reachable: draft.reachable,
+            guessed: draft.guessed,
         };
-        match crate::save_site(
+        match crate::save_site_confirmed(
             &self.selected_bot,
             &name,
             &self.site_mcp,
             &self.site_docs,
             &plan,
+            true,
         ) {
             Ok(report) => {
                 self.status = format!("{report}\nNext: Connections → Test / Sign in.");

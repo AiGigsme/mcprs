@@ -364,6 +364,27 @@ pub fn storage_status(home: &PathBuf, bot: &str, conn: &str) -> String {
     }
 }
 
+/// Open a URL with the platform browser opener (macOS `open`, Linux
+/// `xdg-open`, Windows `start`). Best-effort: the URL above is always
+/// printed as the fallback.
+pub fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(url)
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let r: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no browser opener on this platform",
+    ));
+    let _ = r;
+}
+
 /// Login with an optional pre-registered client_id (for servers
 /// without dynamic client registration). This implements the
 /// `--client-id` the CLI advertises.
@@ -393,7 +414,7 @@ pub fn login_with_client(
     let auth_url = format!("{}?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}&scope={}",
         auth_ep, url_encode(&client_id), url_encode(&redirect), url_encode(&state), url_encode(&challenge), url_encode(mcp_url), url_encode(&scopes));
     println!("Open this page in your browser, sign in, and approve:\n{auth_url}");
-    let _ = std::process::Command::new("open").arg(&auth_url).spawn();
+    open_browser(&auth_url);
     // Wait for one callback hit (5 minute deadline, not forever).
     listener.set_nonblocking(true).map_err(|e| format!("{e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
