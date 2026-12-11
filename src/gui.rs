@@ -3,6 +3,7 @@
 //! (identity, daily focus, topics, schedules, approval), save, and the
 //! daemon carries on. All long work runs on worker threads returning
 //! generation-tagged messages; the UI never blocks on MCP.
+use chrono::{Datelike as _, NaiveDate, TimeZone as _};
 use egui::{Color32, Context, RichText, ScrollArea};
 use std::collections::HashMap;
 use std::error::Error;
@@ -24,6 +25,8 @@ enum Screen {
     Songs,
     Routines,
     Runs,
+    Calendar,
+    Setup,
     AddSite,
     AlwaysOn,
     Settings,
@@ -108,6 +111,10 @@ pub struct McprsApp {
     models_requested: bool,
     checklist_dismissed: bool,
     pull_cancel: std::sync::Arc<AtomicBool>,
+    cal_year: i32,
+    cal_month: u32,
+    cal_selected: String,
+    setup_step: usize,
     set_notifications: bool,
     set_theme: String,
     set_font_scale: f32,
@@ -213,10 +220,15 @@ impl McprsApp {
             })
             .unwrap_or_default();
         apply_appearance(&_cc.egui_ctx, &settings.theme, settings.font_scale);
+        let initial_screen = if bots.is_empty() {
+            Screen::Setup
+        } else {
+            Screen::Overview
+        };
         let mut app = Self {
             bots,
             selected_bot,
-            screen: Screen::Overview,
+            screen: initial_screen,
             status: "Open a bot package, retune it, save — the daemon picks changes up on its next tick.".into(),
             error: String::new(),
             job: None,
@@ -249,6 +261,10 @@ impl McprsApp {
             models_requested: false,
             checklist_dismissed: false,
             pull_cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            cal_year: crate::engine::now_local().year(),
+            cal_month: crate::engine::now_local().month(),
+            cal_selected: crate::engine::now_local().format("%Y-%m-%d").to_string(),
+            setup_step: 0,
             set_notifications: settings.notifications,
             set_theme: if settings.theme.is_empty() { "dark".into() } else { settings.theme.clone() },
             set_font_scale: if settings.font_scale <= 0.0 { 1.0 } else { settings.font_scale },
@@ -708,6 +724,8 @@ impl eframe::App for McprsApp {
             Screen::Songs => self.show_songs(ui),
             Screen::Routines => self.show_routines(ui),
             Screen::Runs => self.show_runs(ui),
+            Screen::Calendar => self.show_calendar(ui),
+            Screen::Setup => self.show_setup(ui),
             Screen::AddSite => self.show_add_site(ui),
             Screen::AlwaysOn => self.show_always_on(ui),
             Screen::Settings => self.show_settings(ui),
@@ -825,6 +843,8 @@ impl McprsApp {
                     (Screen::Songs, "🎵 Songs"),
                     (Screen::Routines, "🔁 Routines"),
                     (Screen::Runs, "▶ Runs"),
+                    (Screen::Calendar, "📅 Calendar"),
+                    (Screen::Setup, "🧙 Setup wizard"),
                     (Screen::AddSite, "➕ Add a site"),
                     (Screen::AlwaysOn, "🗓 Always-on"),
                     (Screen::Settings, "⚙ Settings"),
@@ -915,7 +935,12 @@ impl McprsApp {
                             self.checklist_dismissed = true;
                         }
                     } else {
-                        ui.label(RichText::new("🚀 First-run checklist — shortest path to a first success").strong());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("🚀 First-run checklist — shortest path to a first success").strong());
+                            if ui.small_button("🧙 Open Setup wizard").clicked() {
+                                self.screen = Screen::Setup;
+                            }
+                        });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("✓").color(Color32::from_rgb(120, 220, 150)).strong());
                             ui.vertical(|ui| {
@@ -2739,6 +2764,175 @@ impl McprsApp {
         );
     }
 
+    fn show_calendar(&mut self, ui: &mut egui::Ui) {
+        // Month arithmetic helpers (local, pure).
+        fn shift_month(y: i32, m: u32, delta: i32) -> (i32, u32) {
+            let total = y * 12 + (m as i32 - 1) + delta;
+            (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32)
+        }
+        fn month_name(m: u32) -> &'static str {
+            [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ]
+            .get((m.max(1).min(12) - 1) as usize)
+            .copied()
+            .unwrap_or("?")
+        }
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("📅 Calendar — routines & runs");
+            ui.label("Every routine's upcoming occurrences plus your run history. Export or subscribe from 🏠 Overview / Settings.");
+            let (y, m) = (self.cal_year, self.cal_month);
+            ui.horizontal(|ui| {
+                if ui.button("◀ Prev").clicked() {
+                    let (ny, nm) = shift_month(y, m, -1);
+                    self.cal_year = ny;
+                    self.cal_month = nm;
+                }
+                ui.label(RichText::new(format!("{} {}", month_name(m), y)).strong().size(18.0));
+                if ui.button("Next ▶").clicked() {
+                    let (ny, nm) = shift_month(y, m, 1);
+                    self.cal_year = ny;
+                    self.cal_month = nm;
+                }
+                if ui.button("Today").clicked() {
+                    let today = crate::engine::now_local();
+                    self.cal_year = today.year();
+                    self.cal_month = today.month();
+                    self.cal_selected = today.format("%Y-%m-%d").to_string();
+                }
+            });
+            let Some(bot) = self.bot().cloned() else {
+                ui.label("No bot selected.");
+                return;
+            };
+            let accent = self.bot_color();
+            let first = match NaiveDate::from_ymd_opt(y, m, 1) {
+                Some(d) => d,
+                None => return,
+            };
+            let (ny, nm) = shift_month(y, m, 1);
+            let next_first = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
+            let days_in_month = next_first.pred_opt().unwrap().day();
+            let month_start = chrono::Local.from_local_datetime(&first.and_hms_opt(0, 0, 0).unwrap()).single().unwrap();
+            let month_end = chrono::Local.from_local_datetime(&next_first.and_hms_opt(0, 0, 0).unwrap()).single().unwrap();
+            let today = crate::engine::now_local().date_naive();
+            // Occurrences: (routine name, bot/routine color hex, "HH:MM")
+            let mut occ_by_day: HashMap<NaiveDate, Vec<(String, String, String)>> = HashMap::new();
+            let last_map: HashMap<String, u64> = load("daemon_state.json");
+            for r in &self.routines {
+                let hex = if r.color.is_empty() {
+                    bot_color_hex(&bot)
+                } else {
+                    r.color.clone()
+                };
+                let last_dt = last_map
+                    .get(&r.name)
+                    .and_then(|e| chrono::TimeZone::timestamp_opt(&chrono::Local, *e as i64, 0).single());
+                for occ in engine::routine_occurrences(r, last_dt, month_start, month_end) {
+                    occ_by_day
+                        .entry(occ.date_naive())
+                        .or_default()
+                        .push((r.name.clone(), hex.clone(), occ.format("%H:%M").to_string()));
+                }
+            }
+            let mut runs_by_day: HashMap<NaiveDate, Vec<(String, String)>> = HashMap::new();
+            for rec in self.runs.iter().filter(|r| r.bot == bot.name) {
+                if let Ok(d) = chrono::DateTime::parse_from_str(&rec.started_at, "%Y-%m-%dT%H:%M:%S%z") {
+                    runs_by_day
+                        .entry(d.date_naive())
+                        .or_default()
+                        .push((rec.routine.clone(), rec.status.clone()));
+                }
+            }
+            let lead = first.weekday().num_days_from_monday() as i64;
+            let total_cells = lead + days_in_month as i64;
+            let mut select_date: Option<String> = None;
+            egui::Grid::new("cal_grid").num_columns(7).spacing([6.0, 6.0]).show(ui, |ui| {
+                for h in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
+                    ui.label(RichText::new(h).strong().small());
+                }
+                ui.end_row();
+                for cell in 0..total_cells {
+                    if cell < lead {
+                        ui.label("");
+                    } else {
+                        let day_num = (cell - lead + 1) as u32;
+                        let date = NaiveDate::from_ymd_opt(y, m, day_num).unwrap();
+                        let is_today = date == today;
+                        let resp = ui
+                            .group(|ui| {
+                                ui.set_min_size(egui::vec2(118.0, 62.0));
+                                let mut head = RichText::new(format!("{day_num}"));
+                                if is_today {
+                                    head = head.strong().color(accent);
+                                }
+                                ui.label(head);
+                                if let Some(occs) = occ_by_day.get(&date) {
+                                    for (name, hex, time) in occs.iter().take(3) {
+                                        ui.label(RichText::new(format!("● {time} {name}")).small().color(c32_of_hex(hex)));
+                                    }
+                                    if occs.len() > 3 {
+                                        ui.label(RichText::new(format!("+{} more", occs.len() - 3)).small().color(Color32::from_rgb(145, 155, 175)));
+                                    }
+                                }
+                                if let Some(rs) = runs_by_day.get(&date) {
+                                    let ok = rs.iter().filter(|r| r.1 == "success").count();
+                                    ui.label(RichText::new(format!("▶ {} run(s) · {ok} ok", rs.len())).small());
+                                }
+                            })
+                            .response;
+                        if resp.clicked() {
+                            select_date = Some(date.format("%Y-%m-%d").to_string());
+                        }
+                    }
+                    if (cell + 1) % 7 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+            if let Some(d) = select_date {
+                self.cal_selected = d;
+            }
+            ui.separator();
+            let sel = NaiveDate::parse_from_str(&self.cal_selected, "%Y-%m-%d").unwrap_or(today);
+            ui.heading(format!("{}", sel.format("%A %Y-%m-%d")));
+            let mut any = false;
+            if let Some(occs) = occ_by_day.get(&sel) {
+                any = true;
+                ui.label(RichText::new("Scheduled:").strong());
+                for (name, hex, time) in occs {
+                    ui.label(RichText::new(format!("● {time} — {name}")).color(c32_of_hex(hex)));
+                }
+            }
+            if let Some(rs) = runs_by_day.get(&sel) {
+                any = true;
+                ui.label(RichText::new("Runs:").strong());
+                for (name, status) in rs {
+                    let col = match status.as_str() {
+                        "success" => Color32::from_rgb(120, 220, 150),
+                        "failed" => Color32::from_rgb(232, 120, 120),
+                        _ => Color32::from_rgb(232, 180, 90),
+                    };
+                    ui.label(RichText::new(format!("▶ {name} — {status}")).color(col));
+                }
+            }
+            if !any {
+                ui.label("Nothing scheduled or run this day. Routines you create in 🔁 Routines land here automatically.");
+            }
+        });
+    }
+
     fn show_runs(&mut self, ui: &mut egui::Ui) {
         ui.heading("Runs");
         if ui.button("↻ Reload runs").clicked() {
@@ -2959,6 +3153,363 @@ impl McprsApp {
         });
     }
 
+    fn show_setup(&mut self, ui: &mut egui::Ui) {
+        // Completion state (same signals as the Overview checklist).
+        let bot_done = !self.bots.is_empty();
+        let model_done =
+            self.set_kind != "ollama" || (self.models_checked && !self.ollama_models.is_empty());
+        let conn_done = self
+            .bot()
+            .map(|b| {
+                b.connections.iter().any(|c| c.tool_cache.is_some())
+                    || self.conn_tests.values().any(|v| v.starts_with("ok"))
+            })
+            .unwrap_or(false);
+        let task_done = self.tasks_vec.iter().any(|t| t.status == "done");
+        let done_flags = [bot_done, model_done, conn_done, false, task_done, true];
+        let step_titles = [
+            "Bot",
+            "Model",
+            "Connection",
+            "Sign-in",
+            "First task",
+            "Finish",
+        ];
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("🧙 Setup wizard");
+            ui.label("Five minutes to a working bot: package → model → connection → sign-in → first drafted task. You can leave and come back anytime — progress is computed live.");
+            ui.horizontal_wrapped(|ui| {
+                for (i, title) in step_titles.iter().enumerate() {
+                    let mark = if done_flags[i] { "✓" } else { "○" };
+                    let txt = RichText::new(format!("{mark} {}", title))
+                        .strong()
+                        .color(if i == self.setup_step {
+                            self.bot_color()
+                        } else if done_flags[i] {
+                            Color32::from_rgb(120, 220, 150)
+                        } else {
+                            Color32::from_rgb(145, 155, 175)
+                        });
+                    if ui.button(txt).clicked() {
+                        self.setup_step = i;
+                    }
+                    if i + 1 < step_titles.len() {
+                        ui.label("→");
+                    }
+                }
+            });
+            ui.separator();
+            match self.setup_step {
+                0 => {
+                    ui.label(RichText::new("Step 1 — Your bot package").strong().size(16.0));
+                    ui.label("A bot package = identity (name, icon, color) + connections + model + daily routines. The id is short and permanent; the display name can change anytime on 🏠 Overview.");
+                    if !self.bots.is_empty() {
+                        ui.label("Existing bots (click to pick):");
+                        ui.horizontal_wrapped(|ui| {
+                            for b in self.bots.clone() {
+                                let selected = b.name == self.selected_bot;
+                                if ui
+                                    .selectable_label(selected, format!("{} {} ({})", b.glyph(), b.title(), b.name))
+                                    .clicked()
+                                    && !selected
+                                {
+                                    self.selected_bot = b.name.clone();
+                                    self.sync_package_editors();
+                                    self.selected_routine.clear();
+                                    self.selected_task.clear();
+                                    self.reload_tasks();
+                                    self.reload_routines();
+                                    self.daemon_text = crate::daemon_status(&self.selected_bot.clone());
+                                }
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("New bot id:");
+                        ui.add(egui::TextEdit::singleline(&mut self.new_bot_name).hint_text("e.g. demo").desired_width(180.0));
+                        if ui.button(RichText::new("Create bot").strong()).clicked() {
+                            let name = self.new_bot_name.trim().to_string();
+                            if name.is_empty() || name.contains(char::is_whitespace) {
+                                self.error = "bot id must be one short word, e.g. demo".into();
+                            } else {
+                                let mut list = bots();
+                                if list.iter().any(|b| b.name == name) {
+                                    self.error = format!("bot {name} already exists");
+                                } else {
+                                    list.push(Bot {
+                                        name: name.clone(),
+                                        display_name: name.clone(),
+                                        icon: "🤖".into(),
+                                        color: crate::BOT_COLORS[crate::bot_color_index(&name)].to_string(),
+                                        ..Default::default()
+                                    });
+                                    match save("bots.json", &list) {
+                                        Ok(()) => {
+                                            self.selected_bot = name.clone();
+                                            self.reload_bots();
+                                            self.sync_package_editors();
+                                            self.reload_tasks();
+                                            self.reload_routines();
+                                            self.new_bot_name.clear();
+                                            self.status = format!("Bot {name} created.");
+                                        }
+                                        Err(e) => self.error = e,
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                1 => {
+                    ui.label(RichText::new("Step 2 — Model (local Ollama or hosted API)").strong().size(16.0));
+                    ui.label("Local models never leave this Mac. Pick a tool-capable one (qwen3 class) for Ask/routines. Hosted needs an API key in an env var (Settings explains).");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.set_kind, "ollama".to_string(), "Local (Ollama)");
+                        ui.radio_value(&mut self.set_kind, "openai-compat".to_string(), "Hosted / BYOK");
+                    });
+                    if self.set_kind == "ollama" {
+                        ui.horizontal(|ui| {
+                            ui.label("Ollama host:");
+                            ui.add(egui::TextEdit::singleline(&mut self.set_host).desired_width(240.0));
+                            if ui.button("Load Ollama models").clicked() {
+                                let host = self.set_host.clone();
+                                self.spawn("Listing Ollama models…", move || {
+                                    JobMsg::Models(grok_shared::provider::fetch_ollama_models(&host))
+                                });
+                            }
+                        });
+                        ui.label("Model name (type or pick below — Pull downloads it here):");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.set_model).desired_width(240.0).hint_text("qwen3:8b"));
+                            if ui.button("⬇ Pull model").clicked() {
+                                self.spawn_model_pull();
+                            }
+                        });
+                        if !self.ollama_models.is_empty() {
+                            ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                                for m in &self.ollama_models {
+                                    let mut label = m.name.clone();
+                                    if !m.size_label().is_empty() {
+                                        label += &format!(" ({})", m.size_label());
+                                    }
+                                    if m.is_embedding() {
+                                        label += " · embedding (not for chat)";
+                                    } else if ["qwen3", "qwen2.5", "llama3.1", "llama3.2", "mistral", "devstral", "command-r"].iter().any(|f| m.name.to_lowercase().contains(f)) {
+                                        label += " · tool-capable";
+                                    }
+                                    if ui.selectable_label(self.set_model == m.name, label).clicked() {
+                                        self.set_model = m.name.clone();
+                                    }
+                                }
+                            });
+                        } else if self.models_checked {
+                            ui.label(RichText::new("No models found yet — pull qwen3:8b above, or run `ollama pull qwen3:8b` in a terminal (needs Ollama running: `ollama serve`).").color(Color32::from_rgb(232, 180, 90)));
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Base URL:");
+                            ui.add(egui::TextEdit::singleline(&mut self.set_base).desired_width(280.0).hint_text("https://api.x.ai/v1"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Model:");
+                            ui.add(egui::TextEdit::singleline(&mut self.set_model).desired_width(200.0));
+                            ui.label("Key env var:");
+                            ui.add(egui::TextEdit::singleline(&mut self.set_key_env).desired_width(160.0));
+                        });
+                        ui.label("The key itself comes from that env var in your shell — MCPrs never stores it.");
+                    }
+                    if ui.button(RichText::new("💾 Save model settings").strong()).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.save_settings_from_buffers(&ctx);
+                    }
+                    ui.label(RichText::new(format!("Effective now: {}", self.effective_provider)).small().color(Color32::from_rgb(145, 155, 175)));
+                }
+                2 => {
+                    ui.label(RichText::new("Step 3 — Connect something (one click)").strong().size(16.0));
+                    ui.label("Presets prefill endpoint, auth and env names. Green = official one-click sign-in; amber = community server. The built-in cofi connection needs no account at all.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("🧰 cofi (built-in, no account)").clicked() {
+                            if let Some(b) = self.bot().cloned() {
+                                let _ = b;
+                                let mut list = bots();
+                                if let Some(bb) = list.iter_mut().find(|b| b.name == self.selected_bot) {
+                                    if !bb.connections.iter().any(|c| c.name == "cofi") {
+                                        bb.connections.push(crate::Conn {
+                                            name: "cofi".into(),
+                                            kind: "cofi".into(),
+                                            auth: "none".into(),
+                                            ..Default::default()
+                                        });
+                                        let _ = save("bots.json", &list);
+                                        self.reload_bots();
+                                        self.status = "cofi added — press its Test button below.".into();
+                                    } else {
+                                        self.status = "cofi is already connected.".into();
+                                    }
+                                }
+                            }
+                        }
+                        for preset in crate::presets::PRESETS {
+                            let label = format!("{} {}", preset.icon, preset.name);
+                            if ui
+                                .button(RichText::new(label).color(c32_of_hex(preset.tier.color_hex())))
+                                .on_hover_text(format!("{} — {}", preset.tier.label(), preset.notes))
+                                .clicked()
+                            {
+                                let pid = preset.id.to_string();
+                                match crate::presets::add_preset(&self.selected_bot.clone(), &pid) {
+                                    Ok(msg) => {
+                                        self.status = msg;
+                                        self.reload_bots();
+                                    }
+                                    Err(e) => self.error = e,
+                                }
+                            }
+                        }
+                    });
+                    if let Some(bot) = self.bot().cloned() {
+                        ui.separator();
+                        ui.label("Connections on this bot — press Test to cache its tools (that completes this step):");
+                        for conn in &bot.connections {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&conn.name).strong());
+                                ui.label(format!("{} · {}", conn.kind, if conn.auth.is_empty() { "no login" } else { &conn.auth }));
+                                if let Some(cache) = &conn.tool_cache {
+                                    ui.label(RichText::new(format!("✓ {} tools cached", cache.tools.len())).small().color(Color32::from_rgb(120, 220, 150)));
+                                }
+                                let bname = bot.name.clone();
+                                let cname = conn.name.clone();
+                                if ui.button("Test").clicked() {
+                                    self.spawn("Testing connection…", move || {
+                                        let res = match crate::refresh_tool_cache(&bname, &cname) {
+                                            Ok(n) => format!("ok — {n} tool(s) cached"),
+                                            Err(e) => format!("FAILED: {e}"),
+                                        };
+                                        JobMsg::TestConn(cname, res)
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+                3 => {
+                    ui.label(RichText::new("Step 4 — Sign in (only for browser-sign-in connections)").strong().size(16.0));
+                    ui.label("Skippable: you can sign in later from Connections. Community servers with env keys sign in on their own terms (see the preset notes in Step 3).");
+                    if let Some(bot) = self.bot().cloned() {
+                        let mut any_oauth = false;
+                        for conn in &bot.connections {
+                            if conn.auth == "oauth" {
+                                any_oauth = true;
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&conn.name).strong());
+                                    ui.label(RichText::new(oauth::storage_status(&home(), &bot.name, &conn.name)).small());
+                                    let bname = bot.name.clone();
+                                    let cname = conn.name.clone();
+                                    let url = conn.url.clone().unwrap_or_default();
+                                    let cid = conn.client_id.clone();
+                                    if ui.button("Sign in / re-sign-in").clicked() {
+                                        self.spawn("Waiting for browser sign-in…", move || {
+                                            JobMsg::LoginDone(oauth::login_with_client(&home(), &bname, &cname, &url, if cid.is_empty() { None } else { Some(&cid) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                        if !any_oauth {
+                            ui.label("No browser-sign-in connections on this bot — nothing to do here. Skip to the next step.");
+                        }
+                    }
+                }
+                4 => {
+                    ui.label(RichText::new("Step 5 — Draft your first task (no account needed)").strong().size(16.0));
+                    ui.label("This is the zero-setup success path: the bot writes it, you copy/print/email it from the share menu in ✅ Tasks.");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.task_title).hint_text("e.g. Email Ana about the launch").desired_width(280.0));
+                        egui::ComboBox::from_id_salt("wiz_task_kind")
+                            .selected_text(self.task_kind.clone())
+                            .show_ui(ui, |ui| {
+                                for k in crate::tasks::KINDS {
+                                    ui.selectable_value(&mut self.task_kind, k.to_string(), format!("{} {}", kind_icon(k), k));
+                                }
+                            });
+                        ui.checkbox(&mut self.task_research, "research the web");
+                    });
+                    ui.add(egui::TextEdit::multiline(&mut self.task_instructions).desired_rows(3).desired_width(f32::INFINITY).hint_text("Instructions: who it's for, tone, facts, length…"));
+                    if ui.button(RichText::new("🤖 Create + draft it").strong()).clicked() {
+                        let title = self.task_title.trim().to_string();
+                        if title.is_empty() {
+                            self.error = "task needs a title".into();
+                        } else {
+                            match crate::tasks::create_task(&self.selected_bot.clone(), &title, &self.task_kind.clone(), self.task_instructions.trim(), self.task_research, "") {
+                                Ok(task) => {
+                                    self.selected_task = task.id.clone();
+                                    self.reload_tasks();
+                                    let tid = task.id.clone();
+                                    self.spawn("Drafting…", move || match crate::tasks::execute_task(&tid) {
+                                        Ok(done) => JobMsg::TaskDone(format!("Drafted “{}” [{}].", done.title, done.status)),
+                                        Err(e) => JobMsg::TaskDone(format!("Drafting failed: {e}")),
+                                    });
+                                }
+                                Err(e) => self.error = e,
+                            }
+                        }
+                    }
+                    if task_done {
+                        ui.label(RichText::new("✓ A task has been drafted — see it in ✅ Tasks with the ⬆ share menu.").color(Color32::from_rgb(120, 220, 150)));
+                    }
+                }
+                _ => {
+                    ui.label(RichText::new("Step 6 — Finish").strong().size(16.0));
+                    let rows: [(&str, bool, &str); 4] = [
+                        ("Bot package", bot_done, "🏠 Bot package"),
+                        ("Model ready", model_done, "⚙ Settings"),
+                        ("Connection tested", conn_done, "🔌 Connections"),
+                        ("First task drafted", task_done, "✅ Tasks"),
+                    ];
+                    for (label, done, panel) in rows {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if done { "✓" } else { "○" }).color(if done { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(145, 155, 175) }).strong());
+                            ui.label(label);
+                            ui.label(RichText::new(panel).small().color(Color32::from_rgb(145, 155, 175)));
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("🗓 Turn on always-on (daemon)").clicked() && !self.selected_bot.is_empty() {
+                            match crate::daemon_install(&self.selected_bot.clone()) {
+                                Ok(r) => self.status = r,
+                                Err(e) => self.error = e,
+                            }
+                        }
+                        if ui.button(RichText::new("🏠 Open Bot package").strong()).clicked() {
+                            self.screen = Screen::Overview;
+                        }
+                    });
+                    ui.label("Always-on runs approved routines from a macOS LaunchAgent, even with MCPrs closed. Nothing runs while the Mac sleeps.");
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if self.setup_step > 0 && ui.button("◀ Back").clicked() {
+                    self.setup_step -= 1;
+                }
+                if self.setup_step == 3 && ui.button("Skip sign-in →").clicked() {
+                    self.setup_step = 4;
+                }
+                if self.setup_step < 5 {
+                    if ui.button(RichText::new("Next ▶").strong()).clicked() {
+                        if self.setup_step == 0 && !bot_done {
+                            self.error = "Create or pick a bot first.".into();
+                        } else {
+                            self.setup_step += 1;
+                        }
+                    }
+                }
+                ui.label(RichText::new(format!("Step {} of 6", self.setup_step + 1)).small().color(Color32::from_rgb(145, 155, 175)));
+            });
+        });
+    }
+
     fn show_help(&mut self, ui: &mut egui::Ui) {
         ScrollArea::vertical().show(ui, |ui| {
             ui.heading("❓ Help — MCPrs shortcuts & concepts");
@@ -2999,6 +3550,107 @@ impl McprsApp {
                 "Daemon logs and state live in ~/.grok-connect-bot (Settings → Open). CLI doctor: mcprs doctor <bot>. Full docs: README + docs/ in the repo.",
             ]);
         });
+    }
+
+    fn spawn_model_pull(&mut self) {
+        let model = self.set_model.trim().to_string();
+        if model.is_empty() {
+            self.error = "Type a model name first (e.g. qwen3:8b), then Pull.".into();
+            return;
+        }
+        self.pull_cancel.store(false, Ordering::SeqCst);
+        let cancel = self.pull_cancel.clone();
+        let host = self.set_host.trim_end_matches('/').to_string();
+        self.spawn_streaming("Pulling model…", move |progress| {
+            use std::io::{BufRead, BufReader};
+            match ureq::post(&format!("{host}/api/pull"))
+                .timeout(std::time::Duration::from_secs(3600))
+                .send_json(serde_json::json!({"model": model, "stream": true}))
+            {
+                Ok(resp) => {
+                    let mut reader = BufReader::new(resp.into_reader());
+                    let mut line = String::new();
+                    let mut last_msg = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if cancel.load(Ordering::SeqCst) {
+                                    let _ = progress
+                                        .send(JobMsg::ModelPullDone("Pull cancelled.".into()));
+                                    return;
+                                }
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(line.trim())
+                                {
+                                    let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                                    let total =
+                                        v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let done =
+                                        v.get("completed").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let pct = done
+                                        .checked_mul(100)
+                                        .and_then(|n| n.checked_div(total))
+                                        .map(|p| format!(" {p}%"))
+                                        .unwrap_or_default();
+                                    let msg = format!("Pulling {model}: {st}{pct}");
+                                    if msg != last_msg {
+                                        let _ = progress.send(JobMsg::Progress(msg.clone()));
+                                        last_msg = msg;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = progress
+                                    .send(JobMsg::ModelPullDone(format!("Pull failed: {e}")));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = progress.send(JobMsg::ModelPullDone(format!(
+                        "Pulled {model} — refreshing model list."
+                    )));
+                }
+                Err(e) => {
+                    let _ = progress.send(JobMsg::ModelPullDone(format!(
+                        "Pull failed ({host}): {e}. Is Ollama running? Start it with: ollama serve"
+                    )));
+                }
+            }
+        });
+    }
+
+    fn save_settings_from_buffers(&mut self, ctx: &Context) {
+        let cur = load_settings();
+        let token = if self.set_feed {
+            crate::ensure_calendar_token()
+        } else {
+            cur.calendar_token.clone()
+        };
+        let s = Settings {
+            version: 2,
+            provider_kind: self.set_kind.clone(),
+            provider_host: self.set_host.clone(),
+            provider_base_url: self.set_base.clone(),
+            model: self.set_model.clone(),
+            api_key_env: self.set_key_env.clone(),
+            default_bot: self.selected_bot.clone(),
+            notifications: self.set_notifications,
+            theme: self.set_theme.clone(),
+            font_scale: self.set_font_scale,
+            calendar_feed: self.set_feed,
+            calendar_port: self.set_feed_port.trim().parse().unwrap_or(8787),
+            calendar_token: token,
+        };
+        match save_settings(&s) {
+            Ok(()) => {
+                apply_appearance(ctx, &self.set_theme, self.set_font_scale);
+                self.effective_provider = provider_config().describe();
+                self.status = format!("Settings saved. Effective: {}", self.effective_provider);
+            }
+            Err(e) => self.error = e,
+        }
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui) {
@@ -3054,58 +3706,7 @@ impl McprsApp {
                             });
                         }
                         if self.set_kind == "ollama" && ui.button("⬇ Pull model").clicked() {
-                            let model = self.set_model.trim().to_string();
-                            if model.is_empty() {
-                                self.error = "Type a model name first (e.g. qwen3:8b), then Pull.".into();
-                            } else {
-                                self.pull_cancel.store(false, Ordering::SeqCst);
-                                let cancel = self.pull_cancel.clone();
-                                let host = self.set_host.trim_end_matches('/').to_string();
-                                self.spawn_streaming("Pulling model…", move |progress| {
-                                    use std::io::{BufRead, BufReader};
-                                    match ureq::post(&format!("{host}/api/pull"))
-                                        .timeout(std::time::Duration::from_secs(3600))
-                                        .send_json(serde_json::json!({"model": model, "stream": true}))
-                                    {
-                                        Ok(resp) => {
-                                            let mut reader = BufReader::new(resp.into_reader());
-                                            let mut line = String::new();
-                                            let mut last_msg = String::new();
-                                            loop {
-                                                line.clear();
-                                                match reader.read_line(&mut line) {
-                                                    Ok(0) => break,
-                                                    Ok(_) => {
-                                                        if cancel.load(Ordering::SeqCst) {
-                                                            let _ = progress.send(JobMsg::ModelPullDone("Pull cancelled.".into()));
-                                                            return;
-                                                        }
-                                                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                                                            let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
-                                                            let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
-                                                            let done = v.get("completed").and_then(|x| x.as_u64()).unwrap_or(0);
-                                                            let pct = done.checked_mul(100).and_then(|n| n.checked_div(total)).map(|p| format!(" {p}%")).unwrap_or_default();
-                                                            let msg = format!("Pulling {model}: {st}{pct}");
-                                                            if msg != last_msg {
-                                                                let _ = progress.send(JobMsg::Progress(msg.clone()));
-                                                                last_msg = msg;
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = progress.send(JobMsg::ModelPullDone(format!("Pull failed: {e}")));
-                                                        return;
-                                                    }
-                                                }
-                                            }
-                                            let _ = progress.send(JobMsg::ModelPullDone(format!("Pulled {model} — refreshing model list.")));
-                                        }
-                                        Err(e) => {
-                                            let _ = progress.send(JobMsg::ModelPullDone(format!("Pull failed ({host}): {e}. Is Ollama running? Start it with: ollama serve")));
-                                        }
-                                    }
-                                });
-                            }
+                            self.spawn_model_pull();
                         }
                     });
                     ui.end_row();
@@ -3186,36 +3787,8 @@ impl McprsApp {
                 .button(RichText::new("💾 Save settings").strong())
                 .clicked()
             {
-                let cur = load_settings();
-                let token = if self.set_feed {
-                    crate::ensure_calendar_token()
-                } else {
-                    cur.calendar_token.clone()
-                };
-                let s = Settings {
-                    version: 2,
-                    provider_kind: self.set_kind.clone(),
-                    provider_host: self.set_host.clone(),
-                    provider_base_url: self.set_base.clone(),
-                    model: self.set_model.clone(),
-                    api_key_env: self.set_key_env.clone(),
-                    default_bot: self.selected_bot.clone(),
-                    notifications: self.set_notifications,
-                    theme: self.set_theme.clone(),
-                    font_scale: self.set_font_scale,
-                    calendar_feed: self.set_feed,
-                    calendar_port: self.set_feed_port.trim().parse().unwrap_or(8787),
-                    calendar_token: token,
-                };
-                match save_settings(&s) {
-                    Ok(()) => {
-                        apply_appearance(ui.ctx(), &self.set_theme, self.set_font_scale);
-                        self.effective_provider = provider_config().describe();
-                        self.status =
-                            format!("Settings saved. Effective: {}", self.effective_provider);
-                    }
-                    Err(e) => self.error = e,
-                }
+                let ctx = ui.ctx().clone();
+                self.save_settings_from_buffers(&ctx);
             }
             ui.separator();
             ui.horizontal(|ui| {

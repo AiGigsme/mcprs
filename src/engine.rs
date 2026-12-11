@@ -286,6 +286,33 @@ fn latest_occurrence(r: &Routine, now: DateTime<Local>) -> Option<DateTime<Local
     }
 }
 
+/// All occurrences of a routine in [from, to), by stepping next_run.
+/// Capped at 400 iterations (interval routines can be dense).
+pub fn routine_occurrences(
+    r: &Routine,
+    last: Option<DateTime<Local>>,
+    from: DateTime<Local>,
+    to: DateTime<Local>,
+) -> Vec<DateTime<Local>> {
+    let mut out = Vec::new();
+    let mut cursor = from - chrono::Duration::seconds(1);
+    let mut cur_last = last;
+    for _ in 0..400 {
+        let Some(n) = next_run(r, cur_last, cursor) else {
+            break;
+        };
+        if n >= to {
+            break;
+        }
+        if n >= from {
+            out.push(n);
+        }
+        cur_last = Some(n);
+        cursor = n;
+    }
+    out
+}
+
 pub fn is_due(r: &Routine, last: Option<DateTime<Local>>, now: DateTime<Local>) -> bool {
     if !r.enabled {
         return false;
@@ -1018,5 +1045,41 @@ mod tests {
         assert!(ics.contains("UID:daily-post@demo.mcprs.ics"));
         assert!(ics.contains(r"X-WR-CALNAME:Demo\, Bot"), "{ics}");
         assert!(ics.ends_with("END:VCALENDAR\r\n"), "{ics}");
+    }
+
+    #[test]
+    fn occurrences_daily_and_weekly() {
+        let daily = Routine {
+            schedule: Some(crate::Schedule {
+                kind: "daily".into(),
+                at: "09:00".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let from = Local
+            .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+            .single()
+            .unwrap();
+        let to = Local
+            .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+            .single()
+            .unwrap();
+        let occ = routine_occurrences(&daily, None, from, to);
+        assert_eq!(occ.len(), 31);
+        assert_eq!(occ[0].format("%H:%M").to_string(), "09:00");
+
+        let weekly = Routine {
+            schedule: Some(crate::Schedule {
+                kind: "weekly".into(),
+                at: "10:00".into(),
+                weekdays: vec![0], // Mondays
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let occ = routine_occurrences(&weekly, None, from, to);
+        assert_eq!(occ.len(), 4, "{occ:?}");
+        assert!(occ.iter().all(|d| d.weekday() == chrono::Weekday::Mon));
     }
 }

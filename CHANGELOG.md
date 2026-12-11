@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0 — Setup wizard + Calendar month view
+- **🧙 Setup wizard**: six guided steps (Bot → Model → Connection → Sign-in → First task → Finish), auto-opens on first run with no bots; live completion state, in-app model pull, preset gallery, per-connection Test, sign-in, draft-your-first-task, and always-on finish. Overview checklist links into it.
+- **📅 Calendar month view**: month grid of routine occurrences (engine-computed, RRULE-accurate) plus run history per day, click a day for its schedule/runs detail. Month navigation + Today.
+- Calendar feed and .ics export carry over from 1.4.0/1.1.0; see docs/PRESETS_AND_CALENDAR.md and docs/JETSON.md (ARM64 test recipe).
+
+
 ## 1.4.0 — P2 polish sprint
 - **OS notifications** when routines finish/fail (Settings toggle, macOS Notification Center / Linux notify-send).
 - **❓ Help panel** with shortcuts (Cmd/Ctrl+1–9 sections, Cmd+, Settings — now actually implemented) and concept guides.

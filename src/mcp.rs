@@ -98,7 +98,7 @@ impl StdioConn {
         };
         conn.request(
             "initialize",
-            serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mcprs","version":"1.4.0"}}),
+            serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mcprs","version":"1.5.0"}}),
         )?;
         conn.notify("notifications/initialized", serde_json::json!({}))?;
         Ok(conn)
@@ -385,7 +385,7 @@ impl HttpConn {
             url,
             conn.token.as_deref(),
             None,
-            &serde_json::json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mcprs","version":"1.4.0"}}}),
+            &serde_json::json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mcprs","version":"1.5.0"}}}),
         )?;
         if let Some(s) = reply.session_id {
             conn.session_id = Some(s);
