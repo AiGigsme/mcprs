@@ -831,6 +831,58 @@ fn execute_plan(
     out
 }
 
+/// Execute an exact, previously-previewed plan (GUI Ask "Run plan").
+/// Validates every call against the bot's real tools first, then runs
+/// precisely those calls — the model does not re-plan.
+pub fn execute_approved_plan(
+    bot_name: &str,
+    plan: &serde_json::Value,
+    task_for_summary: &str,
+) -> Result<String, String> {
+    let bot = find_bot(bot_name)?;
+    let (tools, _failed) = gather_tools(&bot);
+    let valid: Vec<(String, String)> = tools
+        .iter()
+        .filter_map(|(c, tv)| {
+            tv.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| (c.clone(), n.to_string()))
+        })
+        .collect();
+    let mut planned: Vec<crate::agent::PlannedCall> = Vec::new();
+    if let Some(calls) = plan.get("calls").and_then(|c| c.as_array()) {
+        for call in calls {
+            planned.push(crate::agent::PlannedCall {
+                connection: call
+                    .get("connection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                tool: call
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                arguments: call
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(serde_json::json!({})),
+            });
+        }
+    }
+    if planned.is_empty() {
+        return Err("approved plan has no calls to run".into());
+    }
+    crate::agent::validate_planned(&planned, &valid)?;
+    let mut held: HashMap<String, mcp::StdioConn> = HashMap::new();
+    let results = execute_plan(&bot, plan, &mut held);
+    let joined = results.join("\n");
+    let cfg = provider_config();
+    let summary_prompt = format!("Task: {task_for_summary}\nTool results:\n{joined}\nAnswer the task in plain, brief words using only these results.");
+    let answer = cofi::provider::chat(&cfg, "", &summary_prompt).unwrap_or_else(|_| joined.clone());
+    Ok(format!("Answer:\n{answer}\n\nTool results:\n{joined}"))
+}
+
 fn ask_bot(bot_name: &str, task: &str, yes: bool) -> Result<String, String> {
     let bot = find_bot(bot_name)?;
     let (tools, failed) = gather_tools(&bot);
@@ -843,6 +895,11 @@ fn ask_bot(bot_name: &str, task: &str, yes: bool) -> Result<String, String> {
         }
     }
     if tools.is_empty() {
+        if failed.is_empty() {
+            return Err(format!(
+                "this bot has no working tools (no enabled connections with tools). Add one in Connections (presets are one click) or: mcprs connect add-cofi {bot_name}"
+            ));
+        }
         return Err(format!(
             "this bot has no working tools. Failed: {}. Run: connect test <bot>",
             failed.join("; ")
@@ -1265,7 +1322,7 @@ fn daemon_uninstall(bot: &str) -> String {
 
 fn usage() -> &'static str {
     "MCPrs — create a bot package, connect it to MCP, hold login, repeat routines\n\n\
-Usage:\n  grok-connect-bot --check\n  grok-connect-bot bot create <name> [--prompt \"...\"]\n  grok-connect-bot bot list\n  grok-connect-bot connect add-cofi <bot>\n  grok-connect-bot connect build <bot> <name> <mcp-url> [docs-url]\n  grok-connect-bot connect add-stdio <bot> <name> -- <command...>\n  grok-connect-bot connect add-http <bot> <name> <url> [--token-env VAR]\n  grok-connect-bot connect add-suno <bot>  (https://api.suno.com/mcp, OAuth sign-in)\n  grok-connect-bot connect add-replit <bot>  (https://mcp.replit.com/server/mcp, OAuth)\n  grok-connect-bot connect presets  (popular MCPs: github, notion, linkedin, youtube, tiktok, x, spotify, figma...)\n  grok-connect-bot connect add-<preset> <bot>\n  grok-connect-bot login <bot> <connection> [--token-env VAR]\n  grok-connect-bot ask <bot> TASK [--yes]\n  grok-connect-bot daemon <bot> [--ticks N] [--tick-secs S]\n  grok-connect-bot daemon install <bot>  (always-on Mac job)\n  grok-connect-bot daemon status <bot>\n  grok-connect-bot daemon uninstall <bot>\n  grok-connect-bot doctor <bot> [connection]\n  grok-connect-bot tools <bot> [connection]\n  grok-connect-bot tool <bot> <connection> <tool>\n  grok-connect-bot song <bot> create --description TEXT [--wait] [--publish]\n  grok-connect-bot song <bot> create --lyrics @file --style STYLE --title TITLE [--publish]\n  grok-connect-bot song <bot> publish <id>... [--remix]\n  grok-connect-bot song <bot> show <id>\n  grok-connect-bot song <bot> edit <id> [--title T] [--lyrics @file] [--caption C]\n  grok-connect-bot connect test <bot>\n  grok-connect-bot tools <bot>\n  grok-connect-bot call <bot> <connection> <tool> '<json>' [--yes]\n  grok-connect-bot tools <bot> [connection]\n  grok-connect-bot tool <bot> <connection> <tool>\n  grok-connect-bot song <bot> create --description TEXT [--wait] [--publish]\n  grok-connect-bot song <bot> publish <id>... [--remix]\n  grok-connect-bot song <bot> show <id>\n  grok-connect-bot routine create <name> <bot> [--every <mins>]\n  grok-connect-bot routine step <routine> <connection> <tool> '<json>'\n  grok-connect-bot routine list\n  grok-connect-bot routine run <name> [--yes]\n  grok-connect-bot routine watch <name> <mins>\n  grok-connect-bot serve <bot>\n\n\
+Usage:\n  mcprs --check\n  mcprs bot create <name> [--prompt \"...\"]\n  mcprs bot list\n  mcprs connect add-cofi <bot>\n  mcprs connect build <bot> <name> <mcp-url> [docs-url]\n  mcprs connect add-stdio <bot> <name> -- <command...>\n  mcprs connect add-http <bot> <name> <url> [--token-env VAR]\n  mcprs connect add-suno <bot>  (https://api.suno.com/mcp, OAuth sign-in)\n  mcprs connect add-replit <bot>  (https://mcp.replit.com/server/mcp, OAuth)\n  mcprs connect presets  (popular MCPs: github, notion, linkedin, youtube, tiktok, x, spotify, figma...)\n  mcprs connect add-<preset> <bot>\n  mcprs login <bot> <connection> [--token-env VAR]\n  mcprs ask <bot> TASK [--yes]\n  mcprs daemon <bot> [--ticks N] [--tick-secs S]\n  mcprs daemon install <bot>  (always-on Mac job)\n  mcprs daemon status <bot>\n  mcprs daemon uninstall <bot>\n  mcprs doctor <bot> [connection]\n  mcprs tools <bot> [connection]\n  mcprs tool <bot> <connection> <tool>\n  mcprs song <bot> create --description TEXT [--wait] [--publish]\n  mcprs song <bot> create --lyrics @file --style STYLE --title TITLE [--publish]\n  mcprs song <bot> publish <id>... [--remix]\n  mcprs song <bot> show <id>\n  mcprs song <bot> edit <id> [--title T] [--lyrics @file] [--caption C]\n  mcprs connect test <bot>\n  mcprs tools <bot>\n  mcprs call <bot> <connection> <tool> '<json>' [--yes]\n  mcprs tools <bot> [connection]\n  mcprs tool <bot> <connection> <tool>\n  mcprs song <bot> create --description TEXT [--wait] [--publish]\n  mcprs song <bot> publish <id>... [--remix]\n  mcprs song <bot> show <id>\n  mcprs routine create <name> <bot> [--every <mins>]\n  mcprs routine step <routine> <connection> <tool> '<json>'\n  mcprs routine list\n  mcprs routine run <name> [--yes]\n  mcprs routine watch <name> <mins>\n  mcprs serve <bot>\n\n\
 Env: GROK_CONNECT_HOME (state dir), GROK_KB_DIR (cofi notes), OLLAMA_HOST.\n\
 Login: Suno and Replit use browser OAuth sign-in (no API key). The token is saved in oauth.json with mode 0600, never printed, and refreshes on its own. Token-env logins still work for other servers."
 }
@@ -1561,7 +1618,7 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             "show" => {
                 let cfg = provider_config();
                 return Ok(format!(
-                    "provider: {}\nmodel: {}\nsettings file: {}\n{}",
+                    "provider: {}\nmodel: {}\nsettings file: {}\n{}\nprecedence: settings.json wins over OLLAMA_HOST / GROK_ASK_MODEL env vars for provider fields (API keys always come from the environment)",
                     s.provider_kind,
                     cfg.model,
                     home().join("settings.json").display(),
@@ -2213,6 +2270,47 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                 .map(|b| format!("{} — {} connection(s)", b.name, b.connections.len()))
                 .collect::<Vec<_>>()
                 .join("\n"))
+        }
+        ["bot", "export", name, ..] => {
+            let bot = find_bot(name)?;
+            let default_path = home().join("exports").join(format!("{name}.json"));
+            let path = args.get(3).map(PathBuf::from).unwrap_or(default_path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
+            }
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&bot).unwrap_or_default(),
+            )
+            .map_err(|e| format!("{e}"))?;
+            let n_conns = bot.connections.len();
+            Ok(format!(
+                "Bot {name} exported ({n_conns} connection(s), tool caches kept) → {}. Import anywhere with: mcprs bot import {}",
+                path.display(),
+                path.display()
+            ))
+        }
+        ["bot", "import", path_str, ..] => {
+            let text = std::fs::read_to_string(path_str)
+                .map_err(|e| format!("cannot read {path_str}: {e}"))?;
+            let mut imported: Bot =
+                serde_json::from_str(&text).map_err(|e| format!("not a bot export: {e}"))?;
+            if imported.name.is_empty() || imported.name.contains(char::is_whitespace) {
+                return Err("imported bot has no valid name".into());
+            }
+            let mut list = bots();
+            let base = imported.name.clone();
+            let mut n = 2;
+            while list.iter().any(|b| b.name == imported.name) {
+                imported.name = format!("{base}-{n}");
+                n += 1;
+            }
+            let final_name = imported.name.clone();
+            list.push(imported);
+            save("bots.json", &list)?;
+            Ok(format!(
+                "Imported bot as {final_name}. Next: mcprs connect cache {final_name} (refreshes tool lists), then sign in where needed: mcprs login {final_name} <connection>"
+            ))
         }
         ["bot", "delete", name, ..] => {
             let mut list = bots();

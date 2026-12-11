@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0 — P1 trust & polish sprint
+- **Ask runs the exact approved plan** (GUI preview → Run executes those calls verbatim via `execute_approved_plan`, re-validated; no silent re-plan).
+- **Validation instead of silent defaults:** routine-step JSON errors refuse the add with the parse error; generic tool forms validate required/integer/number/object fields before running.
+- **Model pull in Settings** (streaming progress + cancel) and tool-capable badges in the catalog; precedence (settings.json > env) stated in Settings and `settings show`; warning when the configured model isn't installed.
+- **Streaming jobs:** song creation reports phases, jobs have a Cancel-view button (honest detach), model pull streams progress.
+- **Tools panel:** switching connections without cache clears stale tools; cache age shown.
+- **Token-env daemon warning** on connection cards + Always-on panel (launchd env limitation).
+- **Staged package edits:** topics now stage in the editor buffer with an "unsaved changes" indicator — Save applies everything at once.
+- **Bot export/import** (`bot export|import`, GUI export button) and Open-state-folder button.
+- Help text rebranded to MCPrs; clearer no-tools error. Routine editor shows an amber needs-review note (daemon skips until approved).
+
+
 ## 1.2.0 — Todo & Task bot (draft anything, send it anywhere)
 - New **✅ Tasks** panel + `mcprs task add|list|do|show|export|delete`: create simple deliverables (email/report/info/doc/slides/sheet/note) from instructions, optionally researched from the web + local notes, drafted by your configured model into formatted markdown.
 - Result pane is a copy-paste/share hub: **⬆ Share / send…** → copy markdown/HTML, save .md/.html/.docx/.pptx/.xlsx/.csv, print, email via your mail app (mailto:), open in default app — no platform OAuth involved.
