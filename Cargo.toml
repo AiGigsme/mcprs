@@ -20,7 +20,7 @@ name = "mcprs"
 path = "src/main.rs"
 
 [dependencies]
-grok-shared = { path = "../grok-shared" }
+grok-shared = { path = "grok-shared" }
 ratatui = "0.29"
 crossterm = "0.28"
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu"] }

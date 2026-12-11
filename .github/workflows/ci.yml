@@ -9,7 +9,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
-      - run: cargo clippy --manifest-path ../grok-shared/Cargo.toml -- -D warnings
-      - run: cargo test --manifest-path ../grok-shared/Cargo.toml
+      - run: cargo fmt --manifest-path grok-shared/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path grok-shared/Cargo.toml -- -D warnings
+      - run: cargo test --manifest-path grok-shared/Cargo.toml
       - run: cargo clippy -- -D warnings
-      - run: cargo test -- --test-threads=1
+      - run: cargo test

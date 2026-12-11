@@ -1,0 +1,11 @@
+[package]
+name = "grok-shared"
+version = "0.2.0"
+edition = "2021"
+description = "Shared Rust code for the Grok apps: cofi tools (web search, page read, local notes, local model)"
+license = "MIT"
+
+[dependencies]
+ureq = { version = "2", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
