@@ -2785,7 +2785,7 @@ impl McprsApp {
                 "November",
                 "December",
             ]
-            .get((m.max(1).min(12) - 1) as usize)
+            .get((m.clamp(1, 12) - 1) as usize)
             .copied()
             .unwrap_or("?")
         }
@@ -3496,13 +3496,13 @@ impl McprsApp {
                 if self.setup_step == 3 && ui.button("Skip sign-in →").clicked() {
                     self.setup_step = 4;
                 }
-                if self.setup_step < 5 {
-                    if ui.button(RichText::new("Next ▶").strong()).clicked() {
-                        if self.setup_step == 0 && !bot_done {
-                            self.error = "Create or pick a bot first.".into();
-                        } else {
-                            self.setup_step += 1;
-                        }
+                if self.setup_step < 5
+                    && ui.button(RichText::new("Next ▶").strong()).clicked()
+                {
+                    if self.setup_step == 0 && !bot_done {
+                        self.error = "Create or pick a bot first.".into();
+                    } else {
+                        self.setup_step += 1;
                     }
                 }
                 ui.label(RichText::new(format!("Step {} of 6", self.setup_step + 1)).small().color(Color32::from_rgb(145, 155, 175)));
