@@ -1136,6 +1136,7 @@ struct RetryState {
 /// Best-effort OS notification (macOS Notification Center via
 /// osascript, Linux notify-send). Failures are silent by design.
 pub fn notify_user(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     #[cfg(target_os = "macos")]
     {
