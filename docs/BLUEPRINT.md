@@ -577,3 +577,64 @@ chosen model (weak local models still fall back to JSON plans);
 extraction is a draft by design; tool cache refresh is explicit
 (no background revalidation); `~/grok-shared` is a symlink into this
 repo, so cursor-bot must keep building from here.
+
+---
+
+## 13. Replan (2026-12-11, v1.2.0) — Tasks bot + revised public-launch order
+
+### Salvage found on this Mac: `~/agentic-browser-v2`
+
+The app remembered as "searches the web, creates docs/PPTs/Excel" is
+**agentic-browser-v2** ("search → read → draft with Ollama → write
+.docx/.xlsx/.pptx/.svg, pure stdlib"). Its design rule — *the model
+supplies knowledge, code supplies structure* — is exactly right, and
+its `agentic/ooxml/` writers (docx 84 + xlsx 248 + pptx 259 lines,
+plus text helpers) port cleanly. Ported in v1.2 as `src/docs.rs`
+(hand-rolled stored-ZIP writer, typed spreadsheet cells with
+formulas/leading-zero protection, valid `screen16x9` pptx, minimal
+docx styles/numbering). Not ported (future candidates):
+`drawing.py`/`layout.py`/`plans.py` (SVG floorplans/orgcharts),
+`decks.py` themes, `sheets.py` aggregation/group-by,
+`suite.py`'s multi-artifact planner. Also surveyed:
+`agentic-swiss-knife` (Streamlit/FastAPI drafting agents — pattern
+only, nothing to salvage) and `agentic-coder` (voice assistant —
+irrelevant).
+
+### Shipped: Todo & Task bot (`src/tasks.rs` + GUI ✅ Tasks)
+
+A task is a simple deliverable — email, report, info/briefing, doc,
+slides, or sheet — created with a title + instructions, optionally
+informed by web search (top pages read) and the local KB. Drafting
+uses the configured provider with kind-specific format rules
+(email gets a Subject line; slides = heading+bullets only; sheet =
+markdown table only). The result lands in a formatted preview pane
+with an **⬆ Share / send…** menu: copy markdown, copy HTML, save
+.md/.html/.docx/.pptx/.xlsx/.csv, print (opens formatted HTML),
+email (mailto: via the user's own mail app), open in default app,
+open tasks folder. **No platform OAuth anywhere in this flow** —
+the OS apps do the sending. CLI parity: `task add|list|do|show|export|delete`.
+
+### Revised public-launch order
+
+The Tasks bot changes the first-run math: a stranger can succeed
+*before connecting anything* (create bot → create task → draft →
+copy/send), which is the single best antidote to the P0-6
+"no guided first success" obstacle. Remaining P0s from
+`docs/FIRST_RUN_OBSTACLES.md`, in new order:
+
+1. **Release + LICENSE + screenshots** (P0-1/P0-2) — publish the
+   notarized zip as a GitHub Release; add MIT LICENSE; capture GUI
+   shots. Half a day.
+2. **First-run checklist card** (P0-6) — Overview checklist whose
+   step 2 is now "Draft your first task (no account needed)".
+3. **Connection edit/delete + bot delete** (P0-3), **song Play/Open**
+   (P0-4), **don't-save-unreachable** in the site builder (P0-5).
+4. **Platform honesty + opener fix** (P0-9).
+5. Then the P1 list (Ask executes approved plan, JSON error surfacing,
+   settings/env precedence disclosure, in-app model pull, job cancel).
+
+Already closed since the obstacle review: P0-7 (LinkedIn preset +
+correct tool + dry-run validation) and P0-8 for preset servers
+(env names prefilled). Calendar LAN feed (PRESETS_AND_CALENDAR.md
+phase 2) follows the public launch; two-way CalDAV/Google sync stays
+last by design.

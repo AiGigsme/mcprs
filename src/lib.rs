@@ -2,6 +2,7 @@
 //! in real time, and repeat routine tasks. Cofi tools are built in, in Rust.
 use grok_shared as cofi;
 pub mod agent;
+pub mod docs;
 pub mod engine;
 pub mod gui;
 mod mcp;
@@ -9,6 +10,7 @@ mod oauth;
 pub mod presets;
 mod sites;
 mod song;
+pub mod tasks;
 pub mod tools;
 
 use serde::{Deserialize, Serialize};
@@ -1450,6 +1452,94 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             ));
         }
         return Err("use: calendar export <bot>".into());
+    }
+    if args.first().map(|s| s.as_str()) == Some("task") {
+        let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        match sub {
+            "add" => {
+                let bot = args.get(2).ok_or("use: task add <bot> \"<title>\" --kind email|report|info|doc|slides|sheet|note --prompt \"<instructions>\" [--research] [--due YYYY-MM-DD]")?;
+                let title = args.get(3).ok_or("missing task title (quote it)")?;
+                find_bot(bot)?;
+                let task = crate::tasks::create_task(
+                    bot,
+                    title,
+                    &arg_after(args, "--kind").unwrap_or_else(|| "note".into()),
+                    &arg_after(args, "--prompt").unwrap_or_default(),
+                    args.iter().any(|a| a == "--research"),
+                    &arg_after(args, "--due").unwrap_or_default(),
+                )?;
+                return Ok(format!(
+                    "Task {} created for bot {} ({}). Draft it: mcprs task do {}",
+                    task.id, bot, task.kind, task.id
+                ));
+            }
+            "list" => {
+                let all = crate::tasks::load_tasks();
+                let mine: Vec<&crate::tasks::Task> = match args.get(2) {
+                    Some(b) => all.iter().filter(|t| &t.bot == b).collect(),
+                    None => all.iter().collect(),
+                };
+                if mine.is_empty() {
+                    return Ok("no tasks yet. Create one: mcprs task add <bot> \"title\" --kind email --prompt \"...\"".into());
+                }
+                return Ok(mine
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{} [{}] {} — {} — {}",
+                            t.id, t.kind, t.title, t.status, t.bot
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"));
+            }
+            "do" => {
+                let id = args.get(2).ok_or("use: task do <task-id>")?;
+                let task = crate::tasks::execute_task(id)?;
+                return Ok(format!(
+                    "Drafted {} ({}) [{status}]:\n{result}",
+                    task.title,
+                    task.id,
+                    status = task.status,
+                    result = task.result
+                ));
+            }
+            "show" => {
+                let id = args.get(2).ok_or("use: task show <task-id>")?;
+                let all = crate::tasks::load_tasks();
+                let task = all
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .ok_or_else(|| format!("no task {id}"))?;
+                return Ok(if task.result.is_empty() {
+                    format!(
+                        "{} ({}) has no result yet — draft: mcprs task do {}",
+                        task.title, task.status, task.id
+                    )
+                } else {
+                    task.result.clone()
+                });
+            }
+            "export" => {
+                let id = args
+                    .get(2)
+                    .ok_or("use: task export <task-id> --format md|html|docx|pptx|xlsx|csv")?;
+                let fmt = arg_after(args, "--format").unwrap_or_else(|| "md".into());
+                let all = crate::tasks::load_tasks();
+                let task = all
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .ok_or_else(|| format!("no task {id}"))?;
+                let path = crate::tasks::export_task(task, &fmt)?;
+                return Ok(format!("Exported {} → {}", task.title, path.display()));
+            }
+            "delete" => {
+                let id = args.get(2).ok_or("use: task delete <task-id>")?;
+                crate::tasks::delete_task(id)?;
+                return Ok(format!("Task {id} deleted"));
+            }
+            _ => return Err("use: task add|list|do|show|export|delete ...".into()),
+        }
     }
     if args.first().map(|s| s.as_str()) == Some("settings") {
         let sub = args.get(1).map(|s| s.as_str()).unwrap_or("show");

@@ -4,6 +4,8 @@ Date: 2026-12-11 · Reviewed at commit `ee8542a` (v1.0.0) · Repo still **privat
 Method: clean-state walkthrough in a temp `GROK_CONNECT_HOME` (CLI) +
 code audit of every first-run surface (GUI empty states, Settings,
 Connections, OAuth, daemon install, packaging), plus the live app.
+Status update 2026-12-11 (v1.1.0/v1.2.0): P0-7 and P0-8 (for preset servers) are fixed — see docs/PRESETS_AND_CALENDAR.md and BLUEPRINT §13. The rest below stands as written.
+
 Severity: **P0** = a new user plausibly bails before ever succeeding ·
 **P1** = friction/confusion that costs trust or support burden ·
 **P2** = polish/missing niceties.

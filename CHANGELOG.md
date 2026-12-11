@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 — Todo & Task bot (draft anything, send it anywhere)
+- New **✅ Tasks** panel + `mcprs task add|list|do|show|export|delete`: create simple deliverables (email/report/info/doc/slides/sheet/note) from instructions, optionally researched from the web + local notes, drafted by your configured model into formatted markdown.
+- Result pane is a copy-paste/share hub: **⬆ Share / send…** → copy markdown/HTML, save .md/.html/.docx/.pptx/.xlsx/.csv, print, email via your mail app (mailto:), open in default app — no platform OAuth involved.
+- Document writers (`src/docs.rs`) ported from `~/agentic-browser-v2`'s OOXML writers: dependency-free .docx/.xlsx (typed cells, formulas, leading-zero-safe)/.pptx generation via a hand-rolled stored-ZIP writer. Roadmap revised in BLUEPRINT §13.
+
+
 ## 1.1.0 — popular presets + calendar export
 - Preset registry (`src/presets.rs`): one-click add for Suno, Replit, GitHub, Notion, Figma, Meta Ads, TikTok (official hosted OAuth); LinkedIn, YouTube, X, Spotify, Instagram/Facebook Pages (community stdio, env names prefilled); Google Calendar official (advanced — own OAuth client). GUI gallery in Connections + Add-Site; CLI `connect presets` / `connect add-<id> <bot>`. Research + honesty notes in `docs/PRESETS_AND_CALENDAR.md`.
 - Routine dry-runs now validate wiring: missing connection or tool-not-in-cache fails loudly (previously green on broken templates). Daily-post template corrected to the real `linkedin_post_create` tool.

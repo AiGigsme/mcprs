@@ -17,6 +17,7 @@ use crate::{
 enum Screen {
     Overview,
     Ask,
+    Tasks,
     Connections,
     Tools,
     Songs,
@@ -41,6 +42,7 @@ enum JobMsg {
     Models(Result<Vec<grok_shared::provider::LocalModel>, String>),
     SiteAnalyzed(String, Option<SiteDraft>),
     LoginDone(String),
+    TaskDone(String),
 }
 
 #[derive(Clone)]
@@ -108,6 +110,16 @@ pub struct McprsApp {
     song_instrumental: bool,
     songs: Vec<crate::tools::SongItem>,
     song_output: String,
+
+    // tasks
+    tasks_vec: Vec<crate::tasks::Task>,
+    selected_task: String,
+    task_title: String,
+    task_kind: String,
+    task_instructions: String,
+    task_research: bool,
+    task_due: String,
+    task_delete_confirm: bool,
 
     // routines
     routines: Vec<Routine>,
@@ -220,6 +232,14 @@ impl McprsApp {
             song_instrumental: false,
             songs: vec![],
             song_output: String::new(),
+            tasks_vec: vec![],
+            selected_task: String::new(),
+            task_title: String::new(),
+            task_kind: "note".into(),
+            task_instructions: String::new(),
+            task_research: false,
+            task_due: String::new(),
+            task_delete_confirm: false,
             routines: vec![],
             runs: vec![],
             selected_routine: String::new(),
@@ -254,6 +274,7 @@ impl McprsApp {
             daemon_confirm: false,
         };
         app.sync_package_editors();
+        app.reload_tasks();
         app.reload_routines();
         app.effective_provider = provider_config().describe();
         if !app.selected_bot.is_empty() {
@@ -307,6 +328,18 @@ impl McprsApp {
                 self.selected_routine = first.name.clone();
                 self.sync_schedule_editors();
             }
+        }
+    }
+
+    fn reload_tasks(&mut self) {
+        self.tasks_vec = crate::tasks::tasks_for(&self.selected_bot.clone());
+        if !self.tasks_vec.iter().any(|t| t.id == self.selected_task) {
+            self.selected_task = self
+                .tasks_vec
+                .iter()
+                .next_back()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
         }
     }
 
@@ -456,6 +489,10 @@ impl McprsApp {
             JobMsg::LoginDone(text) => {
                 self.status = text;
             }
+            JobMsg::TaskDone(text) => {
+                self.reload_tasks();
+                self.status = text;
+            }
         }
     }
 
@@ -532,6 +569,7 @@ impl eframe::App for McprsApp {
         egui::CentralPanel::default().show(ui, |ui| match self.screen {
             Screen::Overview => self.show_overview(ui),
             Screen::Ask => self.show_ask(ui),
+            Screen::Tasks => self.show_tasks(ui),
             Screen::Connections => self.show_connections(ui),
             Screen::Tools => self.show_tools(ui),
             Screen::Songs => self.show_songs(ui),
@@ -578,6 +616,8 @@ impl McprsApp {
                     self.selected_bot = new_sel;
                     self.sync_package_editors();
                     self.selected_routine.clear();
+                    self.selected_task.clear();
+                    self.reload_tasks();
                     self.reload_routines();
                     self.tools_list.clear();
                     self.conn_tests.clear();
@@ -645,6 +685,7 @@ impl McprsApp {
                 let nav: &[(Screen, &str)] = &[
                     (Screen::Overview, "🏠 Bot package / Today"),
                     (Screen::Ask, "💬 Ask the bot"),
+                    (Screen::Tasks, "✅ Tasks"),
                     (Screen::Connections, "🔌 Connections"),
                     (Screen::Tools, "🧰 Tools"),
                     (Screen::Songs, "🎵 Songs"),
@@ -885,6 +926,210 @@ impl McprsApp {
                     ui.label(format!("{} · {} · {}", c.kind, if c.auth.is_empty() { "no login" } else { &c.auth }, test));
                 });
             }
+        });
+    }
+
+    fn show_tasks(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("✅ Tasks — draft anything, send it anywhere");
+            ui.label("The bot drafts it (your local/hosted model, plus web + notes research if ticked). Then you copy, print, email or post it from the ⬆ share button — no platform OAuth needed.");
+            if self.selected_bot.is_empty() {
+                ui.label("Create or pick a bot package first (🏠 Bot package).");
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.task_title).hint_text("Task title, e.g. Email Ana about the launch").desired_width(280.0));
+                egui::ComboBox::from_id_salt("task_kind")
+                    .selected_text(self.task_kind.clone())
+                    .show_ui(ui, |ui| {
+                        for k in crate::tasks::KINDS {
+                            ui.selectable_value(&mut self.task_kind, k.to_string(), format!("{} {}", kind_icon(k), k));
+                        }
+                    });
+                ui.add(egui::TextEdit::singleline(&mut self.task_due).hint_text("due YYYY-MM-DD").desired_width(120.0));
+                ui.checkbox(&mut self.task_research, "research the web first");
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut self.task_instructions)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Instructions: who it's for, tone, facts to include, length…"),
+            );
+            if ui.button(RichText::new("＋ Add task").strong()).clicked() {
+                let title = self.task_title.trim().to_string();
+                if title.is_empty() {
+                    self.error = "task needs a title".into();
+                } else {
+                    match crate::tasks::create_task(
+                        &self.selected_bot.clone(),
+                        &title,
+                        &self.task_kind.clone(),
+                        self.task_instructions.trim(),
+                        self.task_research,
+                        self.task_due.trim(),
+                    ) {
+                        Ok(task) => {
+                            self.selected_task = task.id.clone();
+                            self.task_title.clear();
+                            self.task_instructions.clear();
+                            self.task_due.clear();
+                            self.task_delete_confirm = false;
+                            self.reload_tasks();
+                            self.status = format!("Task “{title}” created — press Draft it when ready.");
+                        }
+                        Err(e) => self.error = e,
+                    }
+                }
+            }
+            ui.separator();
+            let mut select: Option<String> = None;
+            if self.tasks_vec.is_empty() {
+                ui.label("No tasks for this bot yet. Add one above — no account or connection needed to draft.");
+            }
+            for task in &self.tasks_vec {
+                let dot = match task.status.as_str() {
+                    "done" => Color32::from_rgb(120, 220, 150),
+                    "doing" => Color32::from_rgb(232, 180, 90),
+                    "failed" => Color32::from_rgb(232, 120, 120),
+                    _ => Color32::from_rgb(145, 155, 175),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").color(dot));
+                    ui.label(kind_icon(&task.kind));
+                    if ui
+                        .selectable_label(self.selected_task == task.id, RichText::new(&task.title).strong())
+                        .clicked()
+                    {
+                        select = Some(task.id.clone());
+                    }
+                    ui.label(RichText::new(format!("[{}]", task.status)).small().color(Color32::from_rgb(145, 155, 175)));
+                    if !task.due.is_empty() {
+                        ui.label(RichText::new(format!("due {}", task.due)).small());
+                    }
+                });
+            }
+            if let Some(id) = select {
+                self.selected_task = id;
+                self.task_delete_confirm = false;
+            }
+            let Some(task) = self.tasks_vec.iter().find(|t| t.id == self.selected_task).cloned() else {
+                return;
+            };
+            ui.separator();
+            ui.label(RichText::new(format!("{} {}", kind_icon(&task.kind), task.title)).strong().size(17.0));
+            ui.label(format!("status: {} · created {} · due: {}", task.status, task.created_at, if task.due.is_empty() { "—" } else { &task.due }));
+            if !task.instructions.is_empty() {
+                ui.label(RichText::new(format!("“{}”", task.instructions)).italics().color(Color32::from_rgb(170, 178, 195)));
+            }
+            if !task.sources.is_empty() {
+                ui.label(RichText::new(format!("sources: {}", task.sources.join("; "))).small().color(Color32::from_rgb(145, 155, 175)));
+            }
+            ui.horizontal(|ui| {
+                let tid = task.id.clone();
+                if ui.button(RichText::new("🤖 Draft it").strong()).clicked() {
+                    self.spawn("Drafting…", move || match crate::tasks::execute_task(&tid) {
+                        Ok(done) => JobMsg::TaskDone(format!(
+                            "Drafted “{}” [{}] — {} chars. Use ⬆ Share / send… to copy, print, email or save it.",
+                            done.title,
+                            done.status,
+                            done.result.chars().count()
+                        )),
+                        Err(e) => JobMsg::TaskDone(format!("Drafting failed: {e}")),
+                    });
+                }
+                let tid2 = task.id.clone();
+                let is_done = task.status == "done";
+                if ui.button(if is_done { "↩ Mark todo" } else { "✔ Mark done" }).clicked() {
+                    if let Some(t) = self.tasks_vec.iter_mut().find(|t| t.id == tid2) {
+                        t.status = if is_done { "todo".into() } else { "done".into() };
+                        let updated = t.clone();
+                        let _ = crate::tasks::upsert_task(&updated);
+                    }
+                    self.status = "Task status saved.".into();
+                }
+                if ui.button(if self.task_delete_confirm { "⚠ Sure — delete?" } else { "Delete" }).clicked() {
+                    if self.task_delete_confirm {
+                        let _ = crate::tasks::delete_task(&tid2);
+                        self.selected_task.clear();
+                        self.task_delete_confirm = false;
+                        self.reload_tasks();
+                        self.status = "Task deleted.".into();
+                    } else {
+                        self.task_delete_confirm = true;
+                    }
+                }
+            });
+            if task.result.trim().is_empty() {
+                ui.label("No draft yet — press 🤖 Draft it.");
+                return;
+            }
+            ui.separator();
+            // ---- share / send row (the up-arrow button) ----
+            let result_clone = task.result.clone();
+            let title_clone = task.title.clone();
+            let task_forid = task.id.clone();
+            let mut share_note: Option<String> = None;
+            ui.horizontal(|ui| {
+                ui.menu_button("⬆ Share / send…", |ui| {
+                    if ui.button("📋 Copy markdown").clicked() {
+                        ui.ctx().copy_text(result_clone.clone());
+                        share_note = Some("Copied markdown to clipboard — paste anywhere.".into());
+                    }
+                    if ui.button("📋 Copy HTML (formatted)").clicked() {
+                        ui.ctx().copy_text(crate::docs::markdown_to_html(&title_clone, &result_clone));
+                        share_note = Some("Copied formatted HTML to clipboard.".into());
+                    }
+                    ui.separator();
+                    for fmt in ["md", "html", "docx", "pptx", "xlsx", "csv"] {
+                        if ui.button(format!("💾 Save .{fmt}")).clicked() {
+                            if let Some(t) = crate::tasks::load_tasks().iter().find(|t| t.id == task_forid).cloned() {
+                                match crate::tasks::export_task(&t, fmt) {
+                                    Ok(path) => {
+                                        share_note = Some(format!("Saved {path}", path = path.display()));
+                                    }
+                                    Err(e) => {
+                                        share_note = Some(format!("Export failed: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("🖨 Print (opens formatted HTML)").clicked() {
+                        if let Some(t) = crate::tasks::load_tasks().iter().find(|t| t.id == task_forid).cloned() {
+                            if let Ok(path) = crate::tasks::export_task(&t, "html") {
+                                let _ = open_with_os(&path);
+                            }
+                        }
+                    }
+                    if ui.button("✉️ Email… (opens your mail app, no OAuth)").clicked() {
+                        let subject = crate::oauth::url_encode(&title_clone);
+                        let body_text: String = result_clone.chars().take(1800).collect();
+                        let body = crate::oauth::url_encode(&body_text);
+                        let _ = open_url_os(&format!("mailto:?subject={subject}&body={body}"));
+                    }
+                    if ui.button("📄 Open .md in default app").clicked() {
+                        if let Some(t) = crate::tasks::load_tasks().iter().find(|t| t.id == task_forid).cloned() {
+                            if let Ok(path) = crate::tasks::export_task(&t, "md") {
+                                let _ = open_with_os(&path);
+                            }
+                        }
+                    }
+                    if ui.button("📂 Open tasks folder").clicked() {
+                        let _ = open_with_os(&crate::tasks::task_dir());
+                    }
+                });
+                ui.label(RichText::new("copy · save · print · email · open — your OS apps do the sending").small().color(Color32::from_rgb(145, 155, 175)));
+                if let Some(note) = &share_note {
+                    self.status = note.clone();
+                }
+            });
+            ui.label(RichText::new("Result — formatted preview").strong());
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    render_md(ui, &task.result, self.bot_color());
+                });
+            });
         });
     }
 
@@ -2271,6 +2516,127 @@ impl McprsApp {
                 "Ollama not responding? Start it with `ollama serve`, then Load Ollama models.",
             );
         });
+    }
+}
+
+fn open_with_os(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let r = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let r: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no opener on this platform",
+    ));
+    r.map(|_| ()).map_err(|e| format!("could not open: {e}"))
+}
+
+fn open_url_os(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(url)
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let r: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no opener on this platform",
+    ));
+    r.map(|_| ()).map_err(|e| format!("could not open: {e}"))
+}
+
+fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "email" => "✉️",
+        "report" => "📊",
+        "info" => "ℹ️",
+        "doc" => "📄",
+        "slides" => "🎞",
+        "sheet" => "📈",
+        _ => "📝",
+    }
+}
+
+fn add_inline(ui: &mut egui::Ui, text: &str) {
+    let mut rest = text;
+    let mut bold = false;
+    loop {
+        match rest.find("**") {
+            Some(i) => {
+                let seg = &rest[..i];
+                if bold {
+                    ui.label(RichText::new(seg.replace('`', "")).strong());
+                } else {
+                    ui.label(seg.replace('`', ""));
+                }
+                bold = !bold;
+                rest = &rest[i + 2..];
+            }
+            None => {
+                if bold {
+                    ui.label(RichText::new(rest.replace('`', "")).strong());
+                } else {
+                    ui.label(rest.replace('`', ""));
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn render_md(ui: &mut egui::Ui, md: &str, accent: Color32) {
+    let mut in_code = false;
+    for line in md.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            ui.label(
+                RichText::new(line)
+                    .monospace()
+                    .small()
+                    .color(Color32::from_rgb(170, 178, 195)),
+            );
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+            let size = match hashes {
+                1 => 21.0,
+                2 => 17.0,
+                _ => 15.0,
+            };
+            ui.label(
+                RichText::new(t[hashes..].trim().replace('*', ""))
+                    .strong()
+                    .size(size)
+                    .color(accent),
+            );
+            continue;
+        }
+        if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("• ").color(accent));
+                ui.vertical(|ui| add_inline(ui, b));
+            });
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| add_inline(ui, t));
     }
 }
 
