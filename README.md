@@ -51,18 +51,44 @@ Ollama by default (catalog-aware — never picks an embedding model),
 or any OpenAI-compatible endpoint with the key read from an env var
 whose *name* you configure (`$B settings set-provider openai-compat https://api.x.ai/v1 --key-env GROK_API_KEY`).
 
+## Popular presets (one click)
+
+GUI **Connections → Popular presets**, or CLI `mcprs connect presets` /
+`mcprs connect add-<id> <bot>`:
+
+- **One-click sign-in (official hosted):** Suno, Replit, GitHub, Notion,
+  Figma, Meta Ads (`mcp.facebook.com/ads`), TikTok Social MCP.
+- **Official but advanced:** Google Calendar — Google's remote MCP needs
+  *your own* Google OAuth client; see `docs/PRESETS_AND_CALENDAR.md`
+  (which also explains MCPrs' built-in `.ics` calendar export:
+  `mcprs calendar export <bot>` — import once into iOS/Android/Outlook).
+- **Community servers (npx/uvx, env keys):** LinkedIn
+  (`linkedin-mcp-server`), YouTube (`zubeid-youtube-mcp-server`),
+  X (`x-twitter-mcp`), Spotify (`@xavifabregat/spotify-mcp`),
+  Instagram/Facebook Pages (`meta-mcp`, clone first).
+
+Honesty note: Meta, Google, TikTok and X all restrict or meter API
+access on their side — presets prefill everything MCPrs controls
+(endpoint, auth type, env names), but your account/app approval still
+decides what tools appear.
+
 ## Routines — durable daily work
 
 A routine is a saved step list. Steps are **tool calls** or **LLM
 template steps**, and outputs chain between steps:
 
 ```bash
-# Daily LinkedIn-style post: topic rotates, model drafts, tool posts.
+# Daily LinkedIn post: topic rotates, model drafts, tool posts.
+# One-time: create a LinkedIn Developer app (redirect
+# http://localhost:8585/callback), export its client id/secret, add
+# the community preset, and sign in via its linkedin_auth_start tool.
+export LINKEDIN_CLIENT_ID=… LINKEDIN_CLIENT_SECRET=…
+$B connect add-linkedin demo
 $B routine create daily-post demo
 $B routine schedule daily-post daily 09:00
 $B routine llm-step daily-post draft "Write a short LinkedIn post about {{bot.topic}}. Today's focus: {{bot.daily_focus}}" --output-as post_text
-$B routine step daily-post linkedin create_post '{"text":"{{steps.draft.output}}"}'
-$B routine dry-run daily-post     # renders everything, calls nothing
+$B routine step daily-post linkedin linkedin_post_create '{"text":"{{steps.draft.output}}"}'
+$B routine dry-run daily-post     # renders + verifies the wiring, calls nothing
 $B routine approve daily-post     # daemon may now run it unattended
 ```
 

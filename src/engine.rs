@@ -389,6 +389,144 @@ pub fn prev_cron(expr: &str, from: DateTime<Local>) -> Option<DateTime<Local>> {
     None
 }
 
+// ---------------- calendar (.ics) export ----------------
+
+fn ics_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\n', "\\n")
+}
+
+fn ics_fold(line: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for c in line.chars() {
+        if count == 73 {
+            out.push_str("\r\n ");
+            count = 0;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out
+}
+
+fn ics_dt(dt: &DateTime<Local>) -> String {
+    dt.with_timezone(&chrono::Utc)
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string()
+}
+
+fn rrule_for(r: &Routine) -> Option<String> {
+    let s = r.schedule.as_ref()?;
+    match s.kind.as_str() {
+        "daily" => Some("FREQ=DAILY".into()),
+        "weekly" => {
+            let days = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+            let byday: Vec<&str> = s
+                .weekdays
+                .iter()
+                .filter_map(|d| days.get(*d as usize).copied())
+                .collect();
+            if byday.is_empty() {
+                Some("FREQ=WEEKLY".into())
+            } else {
+                Some(format!("FREQ=WEEKLY;BYDAY={}", byday.join(",")))
+            }
+        }
+        "interval" => s
+            .every_mins
+            .or(r.every_mins)
+            .filter(|m| *m > 0)
+            .map(|m| format!("FREQ=MINUTELY;INTERVAL={m}")),
+        "cron" => Some("FREQ=DAILY".into()), // approximation; see description
+        _ => None,
+    }
+}
+
+/// Render a subscribable/importable iCalendar for one bot: each routine
+/// as a recurring event (next occurrence + RRULE), plus recent runs as
+/// single events. Phones/desktops import this file once (iOS/Android/
+/// Outlook all accept .ics), or subscribe by URL once the LAN feed
+/// lands (see docs/PRESETS_AND_CALENDAR.md).
+pub fn render_ics(
+    bot: &Bot,
+    routines: &[Routine],
+    runs: &[RunRecord],
+    now: DateTime<Local>,
+) -> String {
+    let stamp = ics_dt(&now);
+    let mut out: Vec<String> = vec![
+        "BEGIN:VCALENDAR".into(),
+        "VERSION:2.0".into(),
+        "PRODID:-//MCPrs//Bot Calendar//EN".into(),
+        "CALSCALE:GREGORIAN".into(),
+        format!("X-WR-CALNAME:{}", ics_escape(&bot.title())),
+    ];
+    for r in routines.iter().filter(|r| r.bot == bot.name) {
+        let Some(start) = next_run(r, None, now) else {
+            continue;
+        };
+        let end = start + chrono::Duration::minutes(30);
+        out.push("BEGIN:VEVENT".into());
+        out.push(format!("UID:{}@{}.mcprs.ics", r.name, bot.name));
+        out.push(format!("DTSTAMP:{stamp}"));
+        out.push(format!("DTSTART:{}", ics_dt(&start)));
+        out.push(format!("DTEND:{}", ics_dt(&end)));
+        if let Some(rule) = rrule_for(r) {
+            out.push(format!("RRULE:{rule}"));
+        }
+        let summary = format!("{} {} — {}", bot.glyph(), r.name, bot.title());
+        out.push(format!("SUMMARY:{}", ics_escape(&summary)));
+        let mut desc = format!(
+            "MCPrs routine · schedule {} · {} step(s) · approval {}",
+            describe_schedule(r),
+            r.steps.len(),
+            if crate::routine_approved(r) {
+                "approved"
+            } else {
+                "needs review"
+            }
+        );
+        if r.schedule.as_ref().map(|s| s.kind.as_str()) == Some("cron") {
+            desc.push_str(" · cron approximated as daily in calendar export");
+        }
+        out.push(format!("DESCRIPTION:{}", ics_escape(&desc)));
+        out.push("END:VEVENT".into());
+    }
+    for rec in runs.iter().rev().take(50) {
+        if rec.bot != bot.name {
+            continue;
+        }
+        let Ok(parsed) = DateTime::parse_from_str(&rec.started_at, "%Y-%m-%dT%H:%M:%S%z") else {
+            continue;
+        };
+        let start = parsed.with_timezone(&Local);
+        out.push("BEGIN:VEVENT".into());
+        out.push(format!("UID:{}@{}.mcprs.ics", rec.run_id, bot.name));
+        out.push(format!("DTSTAMP:{stamp}"));
+        out.push(format!("DTSTART:{}", ics_dt(&start)));
+        out.push(format!(
+            "DTEND:{}",
+            ics_dt(&(start + chrono::Duration::minutes(10)))
+        ));
+        out.push(format!(
+            "SUMMARY:{}",
+            ics_escape(&format!("▶ {} — {}", rec.routine, rec.status))
+        ));
+        out.push("END:VEVENT".into());
+    }
+    out.push("END:VCALENDAR".into());
+    let mut joined = out
+        .iter()
+        .map(|l| ics_fold(l))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    joined.push_str("\r\n");
+    joined
+}
+
 // ---------------- execution ----------------
 
 pub struct Runtime<'a> {
@@ -511,7 +649,7 @@ pub fn execute<F: FnMut(&str, &str) -> Result<String, String>>(
                 let args = render_value(&step.arguments, &ctx);
                 result.rendered = serde_json::to_string_pretty(&args).unwrap_or_default();
                 if mode == RunMode::DryRun {
-                    Ok("[dry-run] tool step not called.".to_string())
+                    dry_run_check(bot, step)
                 } else {
                     crate::call_tool_pooled(bot, &step.connection, &step.tool, &args, runtime)
                 }
@@ -545,6 +683,37 @@ pub fn execute<F: FnMut(&str, &str) -> Result<String, String>>(
     }
     record.finished_at = iso(&now_local());
     record
+}
+
+/// Dry-run must not look green when the wiring is missing: verify the
+/// connection exists, and the tool against the on-disk cache when one
+/// is present. (Live runs fail loudly at call time either way.)
+fn dry_run_check(bot: &Bot, step: &crate::Step) -> Result<String, String> {
+    let Some(conn) = bot.connections.iter().find(|c| c.name == step.connection) else {
+        return Err(format!(
+            "connection '{}' does not exist on bot {}. Add it first (GUI: Connections → Popular presets, or mcprs connect add-{} {})",
+            step.connection, bot.name, step.connection, bot.name
+        ));
+    };
+    match &conn.tool_cache {
+        Some(cache) if !cache.tools.is_empty() => {
+            let known = cache.tools.iter().any(|tool| {
+                tool.get("name").and_then(|n| n.as_str()) == Some(step.tool.as_str())
+            });
+            if known {
+                Ok("[dry-run] tool step not called. Connection + tool verified against cache.".into())
+            } else {
+                Err(format!(
+                    "tool '{}' is not in {}'s cached tools ({} cached at {}). Run Test/cache to refresh, or fix the tool name.",
+                    step.tool,
+                    conn.name,
+                    cache.tools.len(),
+                    cache.fetched_at
+                ))
+            }
+        }
+        _ => Ok("[dry-run] tool step not called. (Tool unverified — no cache yet; run Test/cache to verify.)".into()),
+    }
 }
 
 fn routine_topic_list(bot: &Bot, routine: &Routine) -> Vec<String> {
@@ -756,6 +925,11 @@ mod tests {
         let bot = Bot {
             name: "demo".into(),
             topics: vec!["robots".into()],
+            connections: vec![crate::Conn {
+                name: "linkedin".into(),
+                kind: "http".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let r = Routine {
@@ -789,5 +963,60 @@ mod tests {
         assert_eq!(rec.status, "dry-run");
         assert!(rec.steps[0].rendered.contains("robots"));
         assert!(rec.steps[1].rendered.contains("[dry-run]"));
+    }
+
+    #[test]
+    fn dry_run_missing_connection_fails_loudly() {
+        let bot = Bot {
+            name: "demo".into(),
+            ..Default::default()
+        };
+        let mut held: HashMap<String, mcp::StdioConn> = HashMap::new();
+        let mut pool: HashMap<String, mcp::HttpConn> = HashMap::new();
+        let mut rt = Runtime::new(&mut held, &mut pool);
+        let r = Routine {
+            name: "post".into(),
+            bot: "demo".into(),
+            steps: vec![crate::Step::tool_step(
+                "linkedin",
+                "linkedin_post_create",
+                serde_json::json!({"text": "hi"}),
+            )],
+            ..Default::default()
+        };
+        let rec = execute(&bot, &r, &mut rt, RunMode::DryRun, 1, &mut |_p, _m| {
+            Ok("unused".into())
+        });
+        assert_eq!(rec.status, "failed");
+        assert!(rec.error.contains("does not exist"), "{}", rec.error);
+    }
+
+    #[test]
+    fn ics_export_has_recurrence_and_escapes() {
+        let bot = Bot {
+            name: "demo".into(),
+            display_name: "Demo, Bot".into(),
+            ..Default::default()
+        };
+        let r = Routine {
+            name: "daily-post".into(),
+            bot: "demo".into(),
+            schedule: Some(crate::Schedule {
+                kind: "daily".into(),
+                at: "09:00".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 11, 8, 0, 0)
+            .single()
+            .unwrap();
+        let ics = render_ics(&bot, &[r], &[], now);
+        assert!(ics.contains("BEGIN:VCALENDAR"));
+        assert!(ics.contains("RRULE:FREQ=DAILY"), "{ics}");
+        assert!(ics.contains("UID:daily-post@demo.mcprs.ics"));
+        assert!(ics.contains(r"X-WR-CALNAME:Demo\, Bot"), "{ics}");
+        assert!(ics.ends_with("END:VCALENDAR\r\n"), "{ics}");
     }
 }

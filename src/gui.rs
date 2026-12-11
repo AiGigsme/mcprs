@@ -858,6 +858,24 @@ impl McprsApp {
                 });
             }
             ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("⬇ Export .ics calendar").clicked() {
+                    let routines: Vec<Routine> = load("routines.json");
+                    let runs = engine::load_runs(&home());
+                    let ics = engine::render_ics(&bot, &routines, &runs, engine::now_local());
+                    let path = home().join(format!("mcprs-{}.ics", bot.name));
+                    match std::fs::write(&path, &ics) {
+                        Ok(()) => {
+                            self.status = format!(
+                                "Calendar written: {} — tap/import it once on iOS/Android/Windows (see docs/PRESETS_AND_CALENDAR.md).",
+                                path.display()
+                            );
+                        }
+                        Err(e) => self.error = format!("{e}"),
+                    }
+                }
+                ui.label(RichText::new("routines as recurring events + recent runs; import once on your phone/desktop").small().color(Color32::from_rgb(145, 155, 175)));
+            });
             ui.label("Connections:");
             for c in &bot.connections {
                 let test = self.conn_tests.get(&c.name).cloned().unwrap_or_else(|| "not tested this session".into());
@@ -1024,6 +1042,27 @@ impl McprsApp {
                 ui.add_space(4.0);
             }
             ui.separator();
+            ui.heading("Popular presets — click to add");
+            ui.label(RichText::new("Green = official one-click sign-in · Blue = official, advanced setup · Amber = community server. After adding, press Test (and Sign in where offered) on its card.").small().color(Color32::from_rgb(145, 155, 175)));
+            ui.horizontal_wrapped(|ui| {
+                for preset in crate::presets::PRESETS {
+                    let label = format!("{} {}", preset.icon, preset.name);
+                    let resp = ui
+                        .button(RichText::new(label).color(c32_of_hex(preset.tier.color_hex())))
+                        .on_hover_text(format!("{} — {}", preset.tier.label(), preset.notes));
+                    if resp.clicked() {
+                        let pid = preset.id.to_string();
+                        match crate::presets::add_preset(&self.selected_bot.clone(), &pid) {
+                            Ok(msg) => {
+                                self.status = msg;
+                                self.reload_bots();
+                            }
+                            Err(e) => self.error = e,
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
             ui.heading("Add a connection");
             egui::Grid::new("add_conn").num_columns(2).show(ui, |ui| {
                 ui.label("Name:"); ui.add(egui::TextEdit::singleline(&mut self.add_name)); ui.end_row();
@@ -1619,7 +1658,7 @@ impl McprsApp {
                                 output_as: "post_text".into(),
                                 ..Default::default()
                             },
-                            Step::tool_step("linkedin", "create_post", serde_json::json!({"text": "{{steps.draft.output}}"})),
+                            Step::tool_step("linkedin", "linkedin_post_create", serde_json::json!({"text": "{{steps.draft.output}}"})),
                         ],
                         schedule: Some(crate::Schedule { kind: "daily".into(), at: "09:00".into(), misfire: "run_once".into(), ..Default::default() }),
                         inputs: serde_json::json!({"topics": []}),
@@ -2004,16 +2043,23 @@ impl McprsApp {
             ui.heading("Add a new site — MCP url + docs url");
             ui.label("MCPrs probes the MCP url, reads the docs for login clues, and verifies tools. Nothing is trusted until you confirm below.");
             ui.horizontal(|ui| {
-                if ui.button("Suno preset").clicked() {
-                    self.site_name = "suno".into();
-                    self.site_transport = "http".into();
-                    self.site_mcp = "https://api.suno.com/mcp".into();
-                }
-                if ui.button("Replit preset").clicked() {
-                    self.site_name = "replit".into();
-                    self.site_transport = "http".into();
-                    self.site_mcp = "https://mcp.replit.com/server/mcp".into();
-                    self.site_docs = "https://docs.replit.com/platforms/mcp-server".into();
+                for preset in crate::presets::PRESETS {
+                    let label = format!("{} {}", preset.icon, preset.name);
+                    if ui
+                        .button(RichText::new(label).color(c32_of_hex(preset.tier.color_hex())))
+                        .on_hover_text(format!("{} — {}", preset.tier.label(), preset.notes))
+                        .clicked()
+                    {
+                        self.site_name = preset.id.to_string();
+                        self.site_transport = preset.kind.to_string();
+                        self.site_mcp = if preset.kind == "http" {
+                            preset.url.to_string()
+                        } else {
+                            preset.command.join(" ")
+                        };
+                        self.site_docs = preset.docs_url.to_string();
+                        self.status = format!("Preset {} filled in — Analyze, confirm, Save.", preset.name);
+                    }
                 }
             });
             egui::Grid::new("add_site_grid").num_columns(2).show(ui, |ui| {

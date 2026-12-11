@@ -6,6 +6,7 @@ pub mod engine;
 pub mod gui;
 mod mcp;
 mod oauth;
+pub mod presets;
 mod sites;
 mod song;
 pub mod tools;
@@ -1261,8 +1262,8 @@ fn daemon_uninstall(bot: &str) -> String {
 }
 
 fn usage() -> &'static str {
-    "grok-connect-bot — create a bot, connect it to MCP, hold login, repeat routines\n\n\
-Usage:\n  grok-connect-bot --check\n  grok-connect-bot bot create <name> [--prompt \"...\"]\n  grok-connect-bot bot list\n  grok-connect-bot connect add-cofi <bot>\n  grok-connect-bot connect build <bot> <name> <mcp-url> [docs-url]\n  grok-connect-bot connect add-stdio <bot> <name> -- <command...>\n  grok-connect-bot connect add-http <bot> <name> <url> [--token-env VAR]\n  grok-connect-bot connect add-suno <bot>  (https://api.suno.com/mcp, OAuth sign-in)\n  grok-connect-bot connect add-replit <bot>  (https://mcp.replit.com/server/mcp, OAuth)\n  grok-connect-bot login <bot> <connection> [--token-env VAR]\n  grok-connect-bot ask <bot> TASK [--yes]\n  grok-connect-bot daemon <bot> [--ticks N] [--tick-secs S]\n  grok-connect-bot daemon install <bot>  (always-on Mac job)\n  grok-connect-bot daemon status <bot>\n  grok-connect-bot daemon uninstall <bot>\n  grok-connect-bot doctor <bot> [connection]\n  grok-connect-bot tools <bot> [connection]\n  grok-connect-bot tool <bot> <connection> <tool>\n  grok-connect-bot song <bot> create --description TEXT [--wait] [--publish]\n  grok-connect-bot song <bot> create --lyrics @file --style STYLE --title TITLE [--publish]\n  grok-connect-bot song <bot> publish <id>... [--remix]\n  grok-connect-bot song <bot> show <id>\n  grok-connect-bot song <bot> edit <id> [--title T] [--lyrics @file] [--caption C]\n  grok-connect-bot connect test <bot>\n  grok-connect-bot tools <bot>\n  grok-connect-bot call <bot> <connection> <tool> '<json>' [--yes]\n  grok-connect-bot tools <bot> [connection]\n  grok-connect-bot tool <bot> <connection> <tool>\n  grok-connect-bot song <bot> create --description TEXT [--wait] [--publish]\n  grok-connect-bot song <bot> publish <id>... [--remix]\n  grok-connect-bot song <bot> show <id>\n  grok-connect-bot routine create <name> <bot> [--every <mins>]\n  grok-connect-bot routine step <routine> <connection> <tool> '<json>'\n  grok-connect-bot routine list\n  grok-connect-bot routine run <name> [--yes]\n  grok-connect-bot routine watch <name> <mins>\n  grok-connect-bot serve <bot>\n\n\
+    "MCPrs — create a bot package, connect it to MCP, hold login, repeat routines\n\n\
+Usage:\n  grok-connect-bot --check\n  grok-connect-bot bot create <name> [--prompt \"...\"]\n  grok-connect-bot bot list\n  grok-connect-bot connect add-cofi <bot>\n  grok-connect-bot connect build <bot> <name> <mcp-url> [docs-url]\n  grok-connect-bot connect add-stdio <bot> <name> -- <command...>\n  grok-connect-bot connect add-http <bot> <name> <url> [--token-env VAR]\n  grok-connect-bot connect add-suno <bot>  (https://api.suno.com/mcp, OAuth sign-in)\n  grok-connect-bot connect add-replit <bot>  (https://mcp.replit.com/server/mcp, OAuth)\n  grok-connect-bot connect presets  (popular MCPs: github, notion, linkedin, youtube, tiktok, x, spotify, figma...)\n  grok-connect-bot connect add-<preset> <bot>\n  grok-connect-bot login <bot> <connection> [--token-env VAR]\n  grok-connect-bot ask <bot> TASK [--yes]\n  grok-connect-bot daemon <bot> [--ticks N] [--tick-secs S]\n  grok-connect-bot daemon install <bot>  (always-on Mac job)\n  grok-connect-bot daemon status <bot>\n  grok-connect-bot daemon uninstall <bot>\n  grok-connect-bot doctor <bot> [connection]\n  grok-connect-bot tools <bot> [connection]\n  grok-connect-bot tool <bot> <connection> <tool>\n  grok-connect-bot song <bot> create --description TEXT [--wait] [--publish]\n  grok-connect-bot song <bot> create --lyrics @file --style STYLE --title TITLE [--publish]\n  grok-connect-bot song <bot> publish <id>... [--remix]\n  grok-connect-bot song <bot> show <id>\n  grok-connect-bot song <bot> edit <id> [--title T] [--lyrics @file] [--caption C]\n  grok-connect-bot connect test <bot>\n  grok-connect-bot tools <bot>\n  grok-connect-bot call <bot> <connection> <tool> '<json>' [--yes]\n  grok-connect-bot tools <bot> [connection]\n  grok-connect-bot tool <bot> <connection> <tool>\n  grok-connect-bot song <bot> create --description TEXT [--wait] [--publish]\n  grok-connect-bot song <bot> publish <id>... [--remix]\n  grok-connect-bot song <bot> show <id>\n  grok-connect-bot routine create <name> <bot> [--every <mins>]\n  grok-connect-bot routine step <routine> <connection> <tool> '<json>'\n  grok-connect-bot routine list\n  grok-connect-bot routine run <name> [--yes]\n  grok-connect-bot routine watch <name> <mins>\n  grok-connect-bot serve <bot>\n\n\
 Env: GROK_CONNECT_HOME (state dir), GROK_KB_DIR (cofi notes), OLLAMA_HOST.\n\
 Login: Suno and Replit use browser OAuth sign-in (no API key). The token is saved in oauth.json with mode 0600, never printed, and refreshes on its own. Token-env logins still work for other servers."
 }
@@ -1432,6 +1433,24 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         save("bots.json", &list)?;
         return Ok(format!("Bot {bot} now has {name} at {url} (sign-in OAuth, no API key). Next: grok-connect-bot login {bot} {name}"));
     }
+    if args.first().map(|s| s.as_str()) == Some("calendar") {
+        // calendar export <bot> — write a subscribable .ics for this bot.
+        let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        if sub == "export" {
+            let bot_name = args.get(2).ok_or("use: calendar export <bot>")?;
+            let bot = find_bot(bot_name)?;
+            let routines: Vec<Routine> = load("routines.json");
+            let runs = engine::load_runs(&home());
+            let ics = engine::render_ics(&bot, &routines, &runs, engine::now_local());
+            let path = home().join(format!("mcprs-{bot_name}.ics"));
+            std::fs::write(&path, &ics).map_err(|e| format!("{e}"))?;
+            return Ok(format!(
+                "Calendar written: {}\nImport it once: iOS (tap the .ics in Files/Mail → Add All), Android (Calendar app → Import), Windows Outlook (File → Open & Export → Import iCalendar). A live subscription URL served by the always-on daemon is the next step — see docs/PRESETS_AND_CALENDAR.md.",
+                path.display()
+            ));
+        }
+        return Err("use: calendar export <bot>".into());
+    }
     if args.first().map(|s| s.as_str()) == Some("settings") {
         let sub = args.get(1).map(|s| s.as_str()).unwrap_or("show");
         let mut s = load_settings();
@@ -1587,6 +1606,32 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         );
         save("bots.json", &list)?;
         return Ok(format!("bot package saved: {summary}"));
+    }
+    if args.first().map(|s| s.as_str()) == Some("connect")
+        && args.get(1).map(|s| s.as_str()) == Some("presets")
+    {
+        let mut out = String::from("Popular MCP presets — add with: connect add-<id> <bot>\n");
+        for p in crate::presets::PRESETS {
+            out.push_str(&crate::presets::describe(p));
+            out.push('\n');
+        }
+        return Ok(out);
+    }
+    if args.first().map(|s| s.as_str()) == Some("connect")
+        && args
+            .get(1)
+            .map(|s| s.as_str())
+            .map(|s| s.starts_with("add-") && s.len() > 4)
+            .unwrap_or(false)
+    {
+        let preset_id = args.get(1).unwrap()[4..].to_string();
+        if crate::presets::find(&preset_id).is_some() {
+            let bot = args
+                .get(2)
+                .ok_or("use: connect add-<preset> <bot>  (see: connect presets)")?
+                .clone();
+            return crate::presets::add_preset(&bot, &preset_id);
+        }
     }
     if args.first().map(|s| s.as_str()) == Some("connect")
         && args.get(1).map(|s| s.as_str()) == Some("cache")

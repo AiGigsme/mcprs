@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 — popular presets + calendar export
+- Preset registry (`src/presets.rs`): one-click add for Suno, Replit, GitHub, Notion, Figma, Meta Ads, TikTok (official hosted OAuth); LinkedIn, YouTube, X, Spotify, Instagram/Facebook Pages (community stdio, env names prefilled); Google Calendar official (advanced — own OAuth client). GUI gallery in Connections + Add-Site; CLI `connect presets` / `connect add-<id> <bot>`. Research + honesty notes in `docs/PRESETS_AND_CALENDAR.md`.
+- Routine dry-runs now validate wiring: missing connection or tool-not-in-cache fails loudly (previously green on broken templates). Daily-post template corrected to the real `linkedin_post_create` tool.
+- Built-in calendar: `.ics` export (`mcprs calendar export <bot>` / GUI Overview button) — routines as recurring events + recent runs, importable/subscribable on iOS/Android/Windows. LAN feed design documented.
+
+
 ## 1.0.0 — blueprint complete
 - Native provider tool-calling (Ollama + OpenAI-compatible) with a bounded, validated agent loop and JSON-plan fallback for models without tool support.
 - On-disk per-connection tool cache (`connect cache`, Doctor/GUI Test refreshes it; Ask reads cache first).
