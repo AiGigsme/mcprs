@@ -364,12 +364,6 @@ pub fn storage_status(home: &PathBuf, bot: &str, conn: &str) -> String {
     }
 }
 
-/// Full login: discovery, registration, browser sign-in, callback, token exchange.
-#[allow(clippy::ptr_arg)]
-pub fn login(home: &PathBuf, bot: &str, conn: &str, mcp_url: &str) -> Result<String, String> {
-    login_with_client(home, bot, conn, mcp_url, None)
-}
-
 /// Login with an optional pre-registered client_id (for servers
 /// without dynamic client registration). This implements the
 /// `--client-id` the CLI advertises.

@@ -26,7 +26,7 @@ mkdir -p "$MACOS" "$CONTENTS/Resources"
 cp target/release/mcprs "$MACOS/mcprs"
 chmod +x "$MACOS/mcprs"
 
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -39,8 +39,10 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>com.mcprs.desktop</string>
     <key>CFBundleExecutable</key>
     <string>mcprs</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.8.0</string>
+    <string>$VERSION</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
@@ -50,17 +52,17 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 PLIST
 
 echo "Signing with identity: $SIGN_IDENTITY"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP"
+codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
 codesign --verify --strict "$APP"
 echo "Built $APP"
 plutil -lint "$CONTENTS/Info.plist"
 
 if [ -n "${NOTARY_PROFILE:-}" ]; then
-  echo "Notarizing with profile $NOTARY_PROFILE…"
+  echo "Notarizing with profile ${NOTARY_PROFILE}..."
   ditto -c -k --keepParent "$APP" "dist/MCPrs-$VERSION.zip"
   xcrun notarytool submit "dist/MCPrs-$VERSION.zip" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$APP"
-  spctl --assess --type execute "$APP"
+  spctl --assess --verbose "$APP"
   echo "Notarized + stapled."
 fi
 

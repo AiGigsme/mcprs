@@ -35,6 +35,64 @@ pub fn doc_hints(text: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocExtraction {
+    pub auth: String,
+    pub scopes: String,
+    pub notes: String,
+}
+
+/// Ask the configured model to extract login facts from fetched docs.
+/// The result is a *draft*: callers must label it unverified and let
+/// the user confirm. Returns None on any failure/validation problem.
+pub fn extract_from_docs(text: &str) -> Option<DocExtraction> {
+    let excerpt: String = text.chars().take(6000).collect();
+    let prompt = format!(
+        "Read these MCP server docs and extract only what they state. Reply with JSON only, no prose:\n{{\"auth\": \"none|oauth|token\", \"scopes\": \"space-separated scopes or empty\", \"notes\": \"one sentence citing the evidence\"}}\nIf the docs do not say, use auth=\"none\" and empty scopes. Docs:\n{excerpt}"
+    );
+    let raw = crate::llm_ask(&prompt, "").ok()?;
+    parse_extraction(&raw)
+}
+
+/// Parse + validate a model extraction reply. Pure (unit-tested).
+pub fn parse_extraction(raw: &str) -> Option<DocExtraction> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    let auth = v
+        .get("auth")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if !matches!(auth.as_str(), "none" | "oauth" | "token") {
+        return None;
+    }
+    let scopes_raw = v.get("scopes").and_then(|x| x.as_str()).unwrap_or("");
+    let scopes: String = scopes_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | ':' | '.' | '/'))
+        .take(160)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let notes: String = v
+        .get("notes")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(240)
+        .collect();
+    Some(DocExtraction {
+        auth,
+        scopes,
+        notes,
+    })
+}
+
 pub struct SitePlan {
     pub auth: String,
     pub scopes: String,
@@ -52,6 +110,12 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
                 for h in doc_hints(&text) {
                     lines.push(format!("  - {h}"));
                 }
+                if let Some(ex) = extract_from_docs(&text) {
+                    lines.push(format!(
+                        "Model extraction (UNVERIFIED — confirm before relying on it): auth={} scopes={} notes={}",
+                        ex.auth, ex.scopes, ex.notes
+                    ));
+                }
             }
         }
         lines.push("Login type chosen: none (stdio)".to_string());
@@ -63,11 +127,13 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
         };
     }
     let mut lines: Vec<String> = Vec::new();
+    let mut docs_text: Option<String> = None;
     lines.push(format!("MCP url: {mcp_url}"));
     if !docs_url.is_empty() {
         lines.push(format!("Docs url: {docs_url}"));
         match cofi::read_page(docs_url) {
             Ok(text) => {
+                docs_text = Some(text.clone());
                 let hints = doc_hints(&text);
                 if hints.is_empty() {
                     lines.push("Docs: read, but no MCP or login lines stood out.".into());
@@ -86,13 +152,13 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
     // Probe with no login: the answer tells us the login type.
     let probe = ureq::post(mcp_url).set("Accept", "application/json, text/event-stream")
         .send_json(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"grok-connect-bot","version":"0.1.0"}}}));
-    let (auth, scopes) = match probe {
+    let (auth, scopes, conclusive) = match probe {
         Ok(r) => {
             lines.push(format!(
                 "Probe: the server answered {} with no login, so no login is needed.",
                 r.status()
             ));
-            ("none".to_string(), String::new())
+            ("none".to_string(), String::new(), true)
         }
         Err(ureq::Error::Status(401, r)) => {
             let www = r.header("WWW-Authenticate").unwrap_or("").to_string();
@@ -101,11 +167,11 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
                 match oauth::discover(mcp_url) {
                     Ok((_, _, _, scopes)) => {
                         lines.push(format!("Login scopes it wants: {scopes}"));
-                        ("oauth".to_string(), scopes)
+                        ("oauth".to_string(), scopes, true)
                     }
                     Err(e) => {
                         lines.push(format!("Login discovery did not finish: {e}. I will save it as OAuth and let login work it out."));
-                        ("oauth".to_string(), String::new())
+                        ("oauth".to_string(), String::new(), true)
                     }
                 }
             } else {
@@ -113,18 +179,34 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
                     "Probe: it asks for a token (401). Save a token source with login --token-env."
                         .into(),
                 );
-                ("token".to_string(), String::new())
+                ("token".to_string(), String::new(), true)
             }
         }
         Err(ureq::Error::Status(code, _)) => {
             lines.push(format!("Probe: it answered {code} with no login. I will save it as OAuth and let login or tools confirm."));
-            ("oauth".to_string(), String::new())
+            ("oauth".to_string(), String::new(), false)
         }
         Err(e) => {
             lines.push(format!("Probe: could not reach it from here ({e}). I will still save it; tools will confirm on your terminal."));
-            ("oauth".to_string(), String::new())
+            ("oauth".to_string(), String::new(), false)
         }
     };
+    let (mut auth, mut scopes) = (auth, scopes);
+    if let Some(text) = &docs_text {
+        if let Some(ex) = extract_from_docs(text) {
+            lines.push(format!(
+                "Model extraction (UNVERIFIED — confirm before saving): auth={} scopes={} notes={}",
+                ex.auth, ex.scopes, ex.notes
+            ));
+            if !conclusive {
+                auth = ex.auth.clone();
+                if scopes.is_empty() {
+                    scopes = ex.scopes.clone();
+                }
+                lines.push("Probe was inconclusive, so the login type below comes from the docs draft above, not the probe.".into());
+            }
+        }
+    }
     lines.push(format!("Login type chosen: {auth}"));
     SitePlan {
         auth,
@@ -180,13 +262,37 @@ pub fn save_site(
     let note = format!("# {name}\nbot: {bot_name}\nmcp: {mcp_url}\ndocs: {docs_url}\nlogin: {}\nscopes: {}\n\n{}\n", plan.auth, plan.scopes, plan.report);
     let _ = std::fs::write(dir.join(format!("{bot_name}-{name}.md")), note);
     let next = match plan.auth.as_str() {
-        _ if plan.kind == "stdio" => format!("Next: grok-connect-bot tools {bot_name}  (the app starts that command and holds it)"),
-        "oauth" => format!("Next: grok-connect-bot login {bot_name} {name}  (sign in in the browser), then: grok-connect-bot tools {bot_name}"),
-        "token" => format!("Next: set the token in an env var, then: grok-connect-bot login {bot_name} {name} --token-env THAT_VAR"),
-        _ => format!("Next: grok-connect-bot tools {bot_name}"),
+        _ if plan.kind == "stdio" => format!("Next: mcprs tools {bot_name}  (the app starts that command and holds it)"),
+        "oauth" => format!("Next: mcprs login {bot_name} {name}  (sign in in the browser), then: mcprs tools {bot_name}"),
+        "token" => format!("Next: set the token in an env var, then: mcprs login {bot_name} {name} --token-env THAT_VAR"),
+        _ => format!("Next: mcprs tools {bot_name}"),
     };
     Ok(format!(
         "Saved the new site {name} for bot {bot_name}.\n{}\n{next}",
         plan.report
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extraction_parses_and_validates() {
+        let ok = parse_extraction(
+            "here: {\"auth\": \"oauth\", \"scopes\": \"api:v0 offline_access\", \"notes\": \"docs say sign in with OAuth\"} done",
+        )
+        .unwrap();
+        assert_eq!(ok.auth, "oauth");
+        assert_eq!(ok.scopes, "api:v0 offline_access");
+        // Invalid auth values and scopes with junk are rejected/sanitized.
+        assert!(parse_extraction("{\"auth\": \"magic\"}").is_none());
+        let dirty = parse_extraction(
+            "{\"auth\": \"token\", \"scopes\": \"a;b\\\"drop\", \"notes\": \"x\"}",
+        )
+        .unwrap();
+        assert_eq!(dirty.auth, "token");
+        assert!(!dirty.scopes.contains(';'));
+        assert!(parse_extraction("no json").is_none());
+    }
 }

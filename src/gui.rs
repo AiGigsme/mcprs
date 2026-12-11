@@ -34,7 +34,7 @@ enum JobMsg {
     ToolsList(String, Result<Vec<serde_json::Value>, String>),
     CallResult(String),
     SongCreate(String),
-    SongLibrary(Result<Vec<crate::tui::SongItem>, String>),
+    SongLibrary(Result<Vec<crate::tools::SongItem>, String>),
     SongAction(String),
     RoutineRun(String, String),
     DaemonStatus(String),
@@ -106,7 +106,7 @@ pub struct McprsApp {
     song_lyrics: String,
     song_publish: bool,
     song_instrumental: bool,
-    songs: Vec<crate::tui::SongItem>,
+    songs: Vec<crate::tools::SongItem>,
     song_output: String,
 
     // routines
@@ -966,6 +966,9 @@ impl McprsApp {
                     if conn.auth == "oauth" {
                         ui.label(RichText::new(format!("token: {} · stored: {}", oauth::token_info(&home(), &bot.name, &conn.name), oauth::storage_status(&home(), &bot.name, &conn.name))).small());
                     }
+                    if let Some(cache) = &conn.tool_cache {
+                        ui.label(RichText::new(format!("cache: {} tool(s) · fetched {}", cache.tools.len(), cache.fetched_at)).small().color(Color32::from_rgb(145, 155, 175)));
+                    }
                     if let Some(test) = self.conn_tests.get(&conn.name) {
                         ui.label(RichText::new(test).small().color(if test.starts_with("ok") { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(232, 120, 120) }));
                     }
@@ -974,19 +977,21 @@ impl McprsApp {
                         let cname = conn.name.clone();
                         if ui.button("Test").clicked() {
                             self.spawn("Testing connection…", move || {
-                                let res = match crate::find_bot(&bname) {
-                                    Ok(b) => match b.connections.iter().find(|c| c.name == cname) {
-                                        Some(c) => {
-                                            let mut c = c.clone();
-                                            c.enabled = true;
-                                            match crate::list_tools(&b, &c) {
-                                                Ok(t) => format!("ok — {} tool(s)", t.as_array().map(|a| a.len()).unwrap_or(0)),
-                                                Err(e) => format!("FAILED: {e}"),
-                                            }
-                                        }
-                                        None => "connection vanished".into(),
-                                    },
-                                    Err(e) => e,
+                                let res = match crate::refresh_tool_cache(&bname, &cname) {
+                                    Ok(n) => {
+                                        let when = crate::find_bot(&bname)
+                                            .ok()
+                                            .and_then(|b| {
+                                                b.connections
+                                                    .iter()
+                                                    .find(|c| c.name == cname)
+                                                    .and_then(|c| c.tool_cache.clone())
+                                            })
+                                            .map(|t| t.fetched_at)
+                                            .unwrap_or_default();
+                                        format!("ok — {n} tool(s) · cached {when}")
+                                    }
+                                    Err(e) => format!("FAILED: {e}"),
                                 };
                                 JobMsg::TestConn(cname, res)
                             });
@@ -1146,15 +1151,38 @@ impl McprsApp {
                         ui.selectable_value(&mut new_conn, c.name.clone(), &c.name);
                     }
                 });
+            let conn_changed = new_conn != self.tools_conn;
             self.tools_conn = new_conn;
+            if conn_changed {
+                if let Some(c) = bot.connections.iter().find(|c| c.name == self.tools_conn) {
+                    if let Some(cache) = &c.tool_cache {
+                        self.tools_list = cache.tools.clone();
+                        self.tool_idx = None;
+                        self.form_values.clear();
+                    }
+                }
+            }
             let bname = bot.name.clone();
             let cname = self.tools_conn.clone();
             if ui.button("Fetch tools").clicked() && !cname.is_empty() {
                 self.spawn("Fetching tools…", move || {
                     let res = match crate::find_bot(&bname) {
                         Ok(b) => match b.connections.iter().find(|c| c.name == cname) {
-                            Some(c) => crate::list_tools(&b, c)
-                                .map(|v| v.as_array().cloned().unwrap_or_default()),
+                            Some(c) => {
+                                let cname2 = c.name.clone();
+                                crate::refresh_tool_cache(&bname, &cname2).map(|_| {
+                                    crate::find_bot(&bname)
+                                        .ok()
+                                        .and_then(|bb| {
+                                            bb.connections
+                                                .iter()
+                                                .find(|x| x.name == cname2)
+                                                .and_then(|x| x.tool_cache.clone())
+                                        })
+                                        .map(|t| t.tools)
+                                        .unwrap_or_default()
+                                })
+                            }
                             None => Err("connection vanished".into()),
                         },
                         Err(e) => Err(e),
@@ -1207,7 +1235,7 @@ impl McprsApp {
                             .color(Color32::from_rgb(145, 155, 175)),
                     );
                 }
-                let props = crate::tui::schema_props(&tool);
+                let props = crate::tools::schema_props(&tool);
                 // enum values straight from the schema
                 let schema_props = tool
                     .get("inputSchema")
@@ -1307,7 +1335,7 @@ impl McprsApp {
         }
     }
 
-    fn generic_args(&self, props: &[crate::tui::GenProp]) -> serde_json::Value {
+    fn generic_args(&self, props: &[crate::tools::GenProp]) -> serde_json::Value {
         let mut obj = serde_json::Map::new();
         for prop in props {
             let raw = self
@@ -1322,12 +1350,12 @@ impl McprsApp {
                 // keep the literal selection; try number coercion
                 obj.insert(
                     prop.name.clone(),
-                    crate::tui::parse_typed_value(&raw, "string"),
+                    crate::tools::parse_typed_value(&raw, "string"),
                 );
             } else {
                 obj.insert(
                     prop.name.clone(),
-                    crate::tui::parse_typed_value(&raw, &prop.kind),
+                    crate::tools::parse_typed_value(&raw, &prop.kind),
                 );
             }
         }
@@ -1371,7 +1399,7 @@ impl McprsApp {
                             Ok(b) => {
                                 let mut held: HashMap<String, crate::mcp::StdioConn> = HashMap::new();
                                 crate::call_tool(&b, "suno", "library-list", &serde_json::json!({"limit": 30}), held.get_mut("suno"))
-                                    .map(|text| crate::tui::parse_library(&text))
+                                    .map(|text| crate::tools::parse_library(&text))
                             }
                             Err(e) => Err(e),
                         };
@@ -1420,6 +1448,20 @@ impl McprsApp {
                                 Err(e) => Err(e),
                             };
                             JobMsg::SongAction(match r { Ok(x) => format!("published: {x}"), Err(e) => format!("publish failed: {e}") })
+                        });
+                    }
+                    let id3 = s.id.clone();
+                    let bname3 = bname.clone();
+                    if ui.small_button("Private").clicked() {
+                        self.spawn("Making private…", move || {
+                            let r = match crate::find_bot(&bname3) {
+                                Ok(b) => {
+                                    let mut held: HashMap<String, crate::mcp::StdioConn> = HashMap::new();
+                                    crate::call_tool(&b, "suno", "audio-settings", &serde_json::json!({"id": id3, "visibility": "private"}), held.get_mut("suno"))
+                                }
+                                Err(e) => Err(e),
+                            };
+                            JobMsg::SongAction(match r { Ok(x) => format!("made private: {x}"), Err(e) => format!("failed: {e}") })
                         });
                     }
                     let _ = i;

@@ -528,3 +528,52 @@ provider tool-calling (validated JSON-plan kept); on-disk tool cache
 (GUI caches test results per session; schemas are re-fetched live);
 Developer ID signing/notarization (script supports env-driven
 identity + notary profile, default is ad-hoc until a cert is wired).
+
+---
+
+## 12. Final 1.0.0 status (2026-12-11, completion sprint)
+
+All deferred items from §11 are now done:
+
+- **Native tool-calling**: `grok-shared::provider::chat_with_tools`
+  (Ollama + OpenAI-compatible shapes, unit-tested parsers) with a
+  bounded, validating agent loop in `src/agent.rs` (mock-tested:
+  execute-then-answer, preview-executes-nothing, unknown-function
+  refusal, first-turn fallback marker). Models without native tools
+  fall back to the validated JSON-plan path. Live-verified with
+  `qwen3:8b` (plan → kb_list → answer) and `tinyllama` (fallback).
+- **LLM site extraction**: `sites::extract_from_docs` drafts
+  auth/scopes/notes from fetched docs, always labeled UNVERIFIED;
+  it only overrides the probe when the probe is inconclusive, and
+  the GUI requires an explicit save click. Pure parser unit-tested.
+  Live-verified against Replit docs (probe OAuth scopes retained,
+  extraction agreed oauth).
+- **On-disk tool cache**: `Conn.tool_cache` persisted in bots.json;
+  `connect cache` + Doctor line + GUI Test refresh it; Ask reads
+  cache first (offline-capable), Tools panel loads it instantly.
+- **TUI removed**: ratatui/crossterm dropped, `src/tui.rs` deleted;
+  tested helpers salvaged into `src/tools.rs`; GUI parity audited
+  (incl. song Private action); `mcprs tui` is now an alias for the GUI.
+- **Signing/notarization**: `dist/MCPrs.app` signed with Developer ID
+  (hardened runtime + timestamp), notarized **Accepted** and stapled;
+  `spctl --assess` → `accepted, source=Notarized Developer ID`
+  (verified on the bundle and on a zip-extracted copy). Two real
+  bugs were caught this way: hardened-runtime flags and the missing
+  `CFBundlePackageType=APPL`. Distribution zip `MCPrs-1.0.0.zip`
+  SHA-256 `d13b84472010a4ba1d3b67c969d169bf1424c3209cae2029a07333dbf8d85587`.
+- **LaunchAgent repointed** to the bundle binary
+  (`dist/MCPrs.app/Contents/MacOS/mcprs daemon demo`, PID verified via
+  lock file + `ps`); daemon lock now self-heals stale PIDs after
+  launchd bootout races.
+- **1.0 gate**: fresh-state GUI smoke (temp home, signed bundle,
+  alive, no panic), temp-home CLI e2e (package → schedule → LLM step
+  → dry-run → approve → live chained run), GitHub CI green, clean
+  clone `cargo test` green. Not tested: a truly fresh second machine
+  (no second Mac available) — first-run GUI Setup/empty-states are
+  implemented and exercised with empty temp homes.
+
+Remaining honest limits: native tool-calling quality depends on the
+chosen model (weak local models still fall back to JSON plans);
+extraction is a draft by design; tool cache refresh is explicit
+(no background revalidation); `~/grok-shared` is a symlink into this
+repo, so cursor-bot must keep building from here.

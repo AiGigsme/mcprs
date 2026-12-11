@@ -14,8 +14,7 @@ no Python needed. (Folder and legacy binary keep the old
 ./target/release/mcprs          # or dist/MCPrs.app once packaged
 ```
 
-No command opens the GUI. `mcprs tui` still opens the legacy terminal
-screen. Every GUI action also exists in the CLI below.
+No command opens the GUI. `mcprs tui` is kept as an alias and opens the GUI (the terminal screen was removed in 1.0 — GUI parity checked).
 
 ### Bot packages (the home screen)
 

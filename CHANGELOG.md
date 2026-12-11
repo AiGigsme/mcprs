@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.0 — blueprint complete
+- Native provider tool-calling (Ollama + OpenAI-compatible) with a bounded, validated agent loop and JSON-plan fallback for models without tool support.
+- On-disk per-connection tool cache (`connect cache`, Doctor/GUI Test refreshes it; Ask reads cache first).
+- Site builder gains model extraction from docs (auth/scopes draft, always labeled UNVERIFIED, human confirms in GUI; only overrides inconclusive probes).
+- Legacy ratatui TUI removed after GUI parity (all flows covered; schema/library helpers salvaged into `tools.rs`); `mcprs tui` alias opens the GUI. ratatui/crossterm deps dropped.
+- Packaging: `scripts/make_app.sh` now stamps the real version; signed/notarized build path exercised with Developer ID.
+
+
 ## 0.8.0 — MCPrs: the full blueprint sprint
 
 Product renamed to **MCPrs**. The folder (`~/grok-connect-bot`), state

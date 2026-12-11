@@ -1,13 +1,14 @@
 //! grok-connect-bot — create a bot, connect it to MCP servers, hold the login
 //! in real time, and repeat routine tasks. Cofi tools are built in, in Rust.
 use grok_shared as cofi;
+pub mod agent;
 pub mod engine;
 pub mod gui;
 mod mcp;
 mod oauth;
 mod sites;
 mod song;
-mod tui;
+pub mod tools;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,6 +79,18 @@ pub struct Conn {
     /// Static OAuth client_id for servers without dynamic registration.
     #[serde(default)]
     pub client_id: String,
+    /// On-disk cache of this connection's discovered tools (schemas as
+    /// returned by tools/list at fetch time). Ask/planning reads the
+    /// cache first so the UI is instant and works offline; `connect
+    /// cache` / Doctor→Test refreshes it.
+    #[serde(default)]
+    pub tool_cache: Option<ToolCache>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ToolCache {
+    pub fetched_at: String,
+    pub tools: Vec<serde_json::Value>,
 }
 
 impl Default for Conn {
@@ -93,6 +106,7 @@ impl Default for Conn {
             enabled: true,
             env_names: vec![],
             client_id: String::new(),
+            tool_cache: None,
         }
     }
 }
@@ -703,10 +717,49 @@ pub use crate::song::{
     build_create_args, clip_ids, flag_value, json_arg, read_value, song_command,
 };
 
+/// Fetch a connection's tools live and persist them as its cache.
+/// Returns the tool count. Used by `connect cache` and the GUI Test button.
+pub fn refresh_tool_cache(bot_name: &str, conn_name: &str) -> Result<usize, String> {
+    let bot = find_bot(bot_name)?;
+    let conn = bot
+        .connections
+        .iter()
+        .find(|c| c.name == conn_name)
+        .ok_or_else(|| format!("bot {bot_name} has no connection {conn_name}"))?
+        .clone();
+    let tools = list_tools(&bot, &conn)?;
+    let arr = tools.as_array().cloned().unwrap_or_default();
+    let count = arr.len();
+    let mut list = bots();
+    if let Some(b) = list.iter_mut().find(|b| b.name == bot_name) {
+        if let Some(c) = b.connections.iter_mut().find(|c| c.name == conn_name) {
+            c.tool_cache = Some(ToolCache {
+                fetched_at: engine::iso(&engine::now_local()),
+                tools: arr,
+            });
+        }
+    }
+    save("bots.json", &list)?;
+    Ok(count)
+}
+
 fn gather_tools(bot: &Bot) -> (Vec<(String, serde_json::Value)>, Vec<String>) {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     for conn in &bot.connections {
+        if !conn.enabled {
+            continue;
+        }
+        // Cache first: planning stays instant/offline-capable. Refresh
+        // explicitly (`connect cache`, Doctor→Test) when servers change.
+        if let Some(cache) = &conn.tool_cache {
+            if !cache.tools.is_empty() {
+                for tool in &cache.tools {
+                    out.push((conn.name.clone(), tool.clone()));
+                }
+                continue;
+            }
+        }
         match list_tools(bot, conn) {
             Ok(tools) => {
                 if let Some(arr) = tools.as_array() {
@@ -792,22 +845,103 @@ fn ask_bot(bot_name: &str, task: &str, yes: bool) -> Result<String, String> {
             failed.join("; ")
         ));
     }
+    let warn = if failed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nNote: these connections gave no tools and were not used: {}",
+            failed.join("; ")
+        )
+    };
+    let valid: Vec<(String, String)> = tools
+        .iter()
+        .filter_map(|(c, tv)| {
+            tv.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| (c.clone(), n.to_string()))
+        })
+        .collect();
+    let cfg = provider_config();
+
+    // --- Native tool-calling loop (Ollama / OpenAI-compatible) ---
+    let (specs, fn_map) = crate::agent::build_tool_specs(&tools);
+    let system = {
+        let base = if bot.prompt.trim().is_empty() {
+            "You are MCPrs, a bot that completes tasks with tools."
+        } else {
+            bot.prompt.trim()
+        };
+        format!("{base}\nUse the provided tools when they fit the task. Use only these tools. If no tool fits, answer directly with no tool calls.")
+    };
+    let history = vec![
+        cofi::provider::ChatMessage::new("system", system),
+        cofi::provider::ChatMessage::new("user", task.to_string()),
+    ];
+    let mut held: HashMap<String, mcp::StdioConn> = HashMap::new();
+    let mut pool: HashMap<String, mcp::HttpConn> = HashMap::new();
+    let mut runtime = engine::Runtime::new(&mut held, &mut pool);
+    let turn = |msgs: &[cofi::provider::ChatMessage],
+                specs: &[cofi::provider::ToolSpec]|
+     -> Result<cofi::provider::ChatOutcome, String> {
+        cofi::provider::chat_with_tools(&cfg, msgs, specs)
+    };
+    let exec = |conn: &str, tool: &str, args: &serde_json::Value| {
+        call_tool_pooled(&bot, conn, tool, args, &mut runtime)
+    };
+    match crate::agent::run_loop(turn, exec, history, &specs, &fn_map, &valid, yes) {
+        Ok(res) => {
+            if !yes {
+                if let Some(preview) = &res.preview {
+                    return Ok(format!(
+                        "Plan (preview only, add --yes to run it):\n{preview}{warn}"
+                    ));
+                }
+                return Ok(format!("Answer:\n{}{warn}", res.answer));
+            }
+            if res.calls_made.is_empty() {
+                return Ok(format!(
+                    "{}{warn}",
+                    if res.answer.trim().is_empty() {
+                        "Plan had no tool calls.".to_string()
+                    } else {
+                        res.answer.clone()
+                    }
+                ));
+            }
+            let joined = res.results.join("\n");
+            let answer = if res.answer.trim().is_empty() {
+                joined.clone()
+            } else {
+                res.answer.clone()
+            };
+            return Ok(format!(
+                "Answer:\n{answer}\n\nTool results:\n{joined}{warn}"
+            ));
+        }
+        Err(e) if e.starts_with("native-failed:") => {
+            // Model/provider does not support native tools yet (or the
+            // first call failed): fall back to the JSON-plan path below.
+            let _ = e;
+        }
+        Err(e) => return Err(e),
+    }
+
+    // --- JSON-plan fallback (models without native tool calling) ---
+    let model = cfg.model.clone();
     let mut tool_text = String::new();
-    for (conn, t) in &tools {
+    for (conn, tool) in &tools {
         tool_text.push_str(&format!(
             "- {conn}.{} args={}\n",
-            t.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-            t.get("inputSchema")
+            tool.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+            tool.get("inputSchema")
                 .map(|s| s.to_string())
                 .unwrap_or_default()
         ));
     }
-    let cfg = provider_config();
-    let model = cfg.model.clone();
     let prompt = format!("You plan tool calls. Reply with JSON only, no prose.\nShape: {{\"calls\":[{{\"connection\":\"cofi\",\"tool\":\"kb_list\",\"arguments\":{{}}}}]}}\nUse only these tools:\n{tool_text}\nTask: {task}\nIf no tool fits, reply {{\"calls\":[]}}.");
     let raw = cofi::provider::chat(&cfg, "", &prompt).map_err(|e| {
         format!(
-            "ask model ({model}) failed: {e}. Provider: {}",
+            "ask model ({model}) failed both native tool-calling and JSON planning: {e}. Provider: {}",
             cfg.describe()
         )
     })?;
@@ -817,50 +951,36 @@ fn ask_bot(bot_name: &str, task: &str, yes: bool) -> Result<String, String> {
         ));
     };
     let pretty = serde_json::to_string_pretty(&plan).unwrap_or_default();
-    let warn = if failed.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nNote: these connections gave no tools and were not used: {}",
-            failed.join("; ")
-        )
-    };
     if !yes {
         return Ok(format!(
             "Plan (preview only, add --yes to run it):\n{pretty}{warn}"
         ));
     }
     // Validate every planned call against the tools actually gathered.
-    let valid: Vec<(String, String)> = tools
-        .iter()
-        .filter_map(|(c, tv)| {
-            tv.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| (c.clone(), n.to_string()))
-        })
-        .collect();
+    let mut planned: Vec<crate::agent::PlannedCall> = Vec::new();
     if let Some(calls) = plan.get("calls").and_then(|c| c.as_array()) {
         for call in calls {
-            let conn = call
-                .get("connection")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-            if !valid.iter().any(|(c, tn)| c == conn && tn == tool) {
-                return Err(format!(
-                    "model planned {conn}.{tool}, which is not a real tool on this bot. Refusing to run it. Valid tools: {}",
-                    valid.iter().map(|(c, tn)| format!("{c}.{tn}")).collect::<Vec<_>>().join(", ")
-                ));
-            }
-            if calls.len() > 16 {
-                return Err(
-                    "model planned more than 16 calls; refusing. Ask for a smaller task.".into(),
-                );
-            }
+            planned.push(crate::agent::PlannedCall {
+                connection: call
+                    .get("connection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                tool: call
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                arguments: call
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(serde_json::json!({})),
+            });
         }
     }
-    let mut held: HashMap<String, mcp::StdioConn> = HashMap::new();
-    let results = execute_plan(&bot, &plan, &mut held);
+    crate::agent::validate_planned(&planned, &valid)?;
+    let mut held2: HashMap<String, mcp::StdioConn> = HashMap::new();
+    let results = execute_plan(&bot, &plan, &mut held2);
     if results.is_empty() {
         return Ok(format!("Plan had no tool calls.\n{pretty}"));
     }
@@ -872,12 +992,34 @@ fn ask_bot(bot_name: &str, task: &str, yes: bool) -> Result<String, String> {
     ))
 }
 
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
+}
+#[cfg(not(unix))]
+fn pid_alive(_pid: i32) -> bool {
+    false
+}
+
 fn daemon(bot_name: &str, max_ticks: Option<u64>, tick_secs: u64) -> Result<String, String> {
     let bot0 = find_bot(bot_name)?;
     // Single-flight lock: a second daemon for the same bot says so
     // instead of double-spending credits / double-posting.
     let lock_path = home().join(format!("daemon-{bot_name}.lock"));
     let _ = std::fs::create_dir_all(home());
+    // Stale-lock recovery: launchd bootout kills the old daemon without
+    // cleanup, so a leftover lock whose PID is dead is removed here
+    // (KeepAlive relaunches us, and we self-heal instead of exit-looping).
+    if lock_path.exists() {
+        let stale = std::fs::read_to_string(&lock_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .map(|pid| !pid_alive(pid))
+            .unwrap_or(true);
+        if stale {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1446,6 +1588,29 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         save("bots.json", &list)?;
         return Ok(format!("bot package saved: {summary}"));
     }
+    if args.first().map(|s| s.as_str()) == Some("connect")
+        && args.get(1).map(|s| s.as_str()) == Some("cache")
+    {
+        let bot_name = args.get(2).ok_or("use: connect cache <bot> [connection]")?;
+        let bot = find_bot(bot_name)?;
+        let only = args.get(3).map(|s| s.as_str());
+        let mut out = Vec::new();
+        for conn in &bot.connections {
+            if let Some(o) = only {
+                if conn.name != o {
+                    continue;
+                }
+            }
+            match refresh_tool_cache(bot_name, &conn.name) {
+                Ok(n) => out.push(format!("{}: cached {n} tool(s)", conn.name)),
+                Err(e) => out.push(format!("{}: FAILED {e}", conn.name)),
+            }
+        }
+        if out.is_empty() {
+            out.push("no connections to cache".into());
+        }
+        return Ok(out.join("\n"));
+    }
     if args.first().map(|s| s.as_str()) == Some("doctor") {
         let bot_name = args.get(1).ok_or("use: doctor <bot> [connection]")?;
         let bot = find_bot(bot_name)?;
@@ -1486,6 +1651,13 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                     "  token env {}: {}",
                     conn.token_env.as_deref().unwrap_or(""),
                     held_token(&bot, conn).is_some()
+                ));
+            }
+            if let Some(cache) = &conn.tool_cache {
+                out.push(format!(
+                    "  cache: {} tool(s) fetched {}",
+                    cache.tools.len(),
+                    cache.fetched_at
                 ));
             }
             match list_tools(&bot, conn) {
@@ -1995,13 +2167,11 @@ fn run_cli(args: &[String]) -> Result<String, String> {
 
 pub fn main_entry() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // No command opens MCPrs (the GUI), like a normal app. The legacy
-    // ratatui screen is still available as `tui` / MCPRS_TUI=1.
+    // No command opens MCPrs (the GUI), like a normal app.
     // CLI commands still work for setup and scripts.
-    let want_tui = std::env::var("MCPRS_TUI")
-        .map(|v| v == "1")
-        .unwrap_or(false);
     if args.is_empty() || args[0] == "app" || args[0] == "gui" || args[0] == "tui" {
+        // `tui` is kept as an alias for muscle memory; the terminal
+        // screen itself was removed in 1.0 (GUI parity — see README).
         let bot = args
             .get(1)
             .cloned()
@@ -2015,26 +2185,8 @@ pub fn main_entry() {
             })
             .filter(|s| !s.is_empty())
             .or_else(|| bots().first().map(|b| b.name.clone()));
-        if args.first().map(|s| s.as_str()) == Some("tui") || want_tui {
-            match bot {
-                Some(name) => {
-                    if let Err(e) = tui::run(&name) {
-                        eprintln!("error: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                None => println!(
-                    "No bot yet. Create one first:\n  mcprs bot create demo\n  mcprs connect add-suno demo\n  mcprs login demo suno\nThen run: mcprs"
-                ),
-            }
-            return;
-        }
         if let Err(e) = gui::run(bot) {
             eprintln!("MCPrs GUI failed: {e}");
-            // Headless fallback: the terminal screen still works.
-            if let Some(name) = bots().first().map(|b| b.name.clone()) {
-                let _ = tui::run(&name);
-            }
             std::process::exit(1);
         }
         return;
