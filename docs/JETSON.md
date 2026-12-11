@@ -45,3 +45,32 @@ $B calendar export demo && head -5 ~/.grok-connect-bot/mcprs-demo.ics
   (remember settings.json precedence: the Settings file wins over env).
 - Report back: `uname -m`, JetPack version (`cat /etc/nv_tegra_release`),
   test result line, and any linker/pkg-config errors verbatim.
+
+## Measured results (2026-12-11, first on-device run)
+
+Device: `tegra-ubuntu`, JetPack R36.4.7, aarch64, 6 cores, 7.4 GiB RAM,
+rootfs on mmcblk (35G free), rustc 1.100.1. Reached from the Mac via
+`ssh -i ~/.ssh/polybot_brev jetson@192.168.0.107` (LAN; the headless
+agent shell has no LAN/mDNS visibility, but direct IP + key works).
+
+- `cargo test` (cold, `CARGO_BUILD_JOBS=2`): **35 passed, 0 failed**
+  (lib suite) in a few minutes.
+- `cargo build --release`: **11m47s**, producing an `ELF 64-bit ARM
+  aarch64` `mcprs`; `./mcprs --check` → `MCPrs ok … cofi_tools=5`.
+- Daemon + calendar feed smoke: feed on, daemon started, correct token
+  → `200` + `BEGIN:VCALENDAR`, wrong token → `404`. Daemon log shows
+  the `[calendar-feed] serving … on :8787` line.
+
+Missing on this Jetson: `libxkbcommon-dev` (sudo needs a password).
+Worked around without sudo by extracting the .deb into a user sysroot:
+
+```bash
+mkdir -p ~/xkb-sysroot && cd ~/xkb-sysroot
+apt-get download libxkbcommon-dev libxkbcommon-x11-dev
+for f in *.deb; do dpkg-deb -x "$f" .; done
+sed -i "s|^prefix=/usr|prefix=$HOME/xkb-sysroot/usr|" usr/lib/aarch64-linux-gnu/pkgconfig/*.pc
+export PKG_CONFIG_PATH=$HOME/xkb-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig
+```
+
+(Proper fix when sudo is available: `sudo apt-get install -y
+libxkbcommon-dev libxkbcommon-x11-dev` and drop the sysroot vars.)
