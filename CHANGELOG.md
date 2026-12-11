@@ -1,0 +1,51 @@
+# Changelog
+
+## 0.8.0 — MCPrs: the full blueprint sprint
+
+Product renamed to **MCPrs**. The folder (`~/grok-connect-bot`), state
+(`~/.grok-connect-bot`), legacy binary name, and CLI remain so the
+LaunchAgent and existing commands keep working; a second `mcprs`
+binary (same code) is now the primary name.
+
+- **GUI (egui)**: run with no command. Bot packages are the center:
+  every bot has a display name, icon, tagline, and identity color used
+  across the sidebar, routine rows, and run records. Open a package,
+  retune its system prompt, daily focus, and rotating topics, save —
+  the daemon picks it up on its next tick. Panels: Bot package/Today,
+  Ask (plan preview → run), Connections (test/sign-in/storage status),
+  Tools (schema forms incl. enums), Songs, Routines (schedule editor,
+  step builder, dry-run, approval), Runs, Add a site, Always-on,
+  Settings (Ollama catalog / BYOK). Legacy ratatui screen: `mcprs tui`.
+- **Routines v2**: steps are tool calls *or* LLM templates; outputs
+  chain (`{{steps.draft.output}}`, `{{bot.topic}}`, `{{bot.daily_focus}}`,
+  `{{inputs.x}}`, `{{run.date}}`). Schedules: interval, daily-at,
+  weekly, cron — with next-run computation and misfire policy.
+  Approval model: routines daemon-run only when their definition hash
+  is approved; any edit flips them to needs-review. Failure backoff
+  (never a 30 s hot loop), single-flight daemon lock, run records in
+  `runs.jsonl` with per-step results.
+- **Provider layer** (in `grok-shared`): Ollama model catalog +
+  chat-model picking (never embedding models), OpenAI-compatible BYOK
+  chat (key from env by name, never stored). Settings in
+  `settings.json`; CLI: `models`, `settings show|set-model|set-provider`.
+  `ask` validates planned calls against real tools before running.
+- **Core hardening**: library crate + thin binary; atomic saves
+  (temp+rename, 0700/0600), corrupt files moved aside instead of
+  silently emptied; MCP stdio request timeouts + stderr logs +
+  `tools/list` pagination; pooled held HTTP sessions for routine runs;
+  `structuredContent`/`isError` surfaced; OAuth `--client-id` support,
+  callback timeout, and visible Keychain-vs-file-fallback status in
+  `doctor`. Tests pass in parallel (13 unit tests).
+- **Packaging**: `scripts/make_app.sh` builds `dist/MCPrs.app`
+  (ad-hoc by default; Developer ID + notarization via env, FileMap
+  pattern). Daily-song and daily-post-draft routine templates in the GUI.
+
+## 0.2.0
+- In-app screen is the default: create songs, custom lyrics and style, ask, any-tool forms from server schemas, my songs, routines, always-on, sign-in, add a site.
+- Tokens move to the Mac Keychain with a file fallback and earlier refresh.
+- Suno login asks for Suno's own scopes; held HTTP sessions keep the MCP session id.
+- Generic site builder learns new MCP sites from an MCP url (web or stdio command) plus a docs url.
+- Shared code lives once in grok-shared.
+
+## 0.1.0
+- First MVP: bot registry, cofi tools in Rust, MCP stdio and HTTP clients, routines and daemon.
