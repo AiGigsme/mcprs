@@ -27,6 +27,7 @@ enum Screen {
     AddSite,
     AlwaysOn,
     Settings,
+    Help,
 }
 
 enum JobMsg {
@@ -107,6 +108,11 @@ pub struct McprsApp {
     models_requested: bool,
     checklist_dismissed: bool,
     pull_cancel: std::sync::Arc<AtomicBool>,
+    set_notifications: bool,
+    set_theme: String,
+    set_font_scale: f32,
+    set_feed: bool,
+    set_feed_port: String,
 
     // tools
     tools_conn: String,
@@ -206,6 +212,7 @@ impl McprsApp {
                 }
             })
             .unwrap_or_default();
+        apply_appearance(&_cc.egui_ctx, &settings.theme, settings.font_scale);
         let mut app = Self {
             bots,
             selected_bot,
@@ -242,6 +249,11 @@ impl McprsApp {
             models_requested: false,
             checklist_dismissed: false,
             pull_cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            set_notifications: settings.notifications,
+            set_theme: if settings.theme.is_empty() { "dark".into() } else { settings.theme.clone() },
+            set_font_scale: if settings.font_scale <= 0.0 { 1.0 } else { settings.font_scale },
+            set_feed: settings.calendar_feed,
+            set_feed_port: settings.calendar_port.to_string(),
             tools_conn: String::new(),
             tools_list: vec![],
             tools_search: String::new(),
@@ -635,6 +647,28 @@ impl eframe::App for McprsApp {
                 self.models_checked = true;
             }
         }
+        // Keyboard shortcuts: Cmd/Ctrl+1..9 jump between sections, Cmd+, = Settings.
+        {
+            let shortcuts: [(egui::Key, Screen); 9] = [
+                (egui::Key::Num1, Screen::Overview),
+                (egui::Key::Num2, Screen::Ask),
+                (egui::Key::Num3, Screen::Tasks),
+                (egui::Key::Num4, Screen::Connections),
+                (egui::Key::Num5, Screen::Tools),
+                (egui::Key::Num6, Screen::Songs),
+                (egui::Key::Num7, Screen::Routines),
+                (egui::Key::Num8, Screen::Runs),
+                (egui::Key::Num9, Screen::Settings),
+            ];
+            for (key, scr) in shortcuts {
+                if context.input(|i| i.modifiers.command && i.key_pressed(key)) {
+                    self.screen = scr;
+                }
+            }
+            if context.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
+                self.screen = Screen::Settings;
+            }
+        }
         self.poll_job();
         if self.job.is_some() {
             context.request_repaint_after(std::time::Duration::from_millis(200));
@@ -677,6 +711,7 @@ impl eframe::App for McprsApp {
             Screen::AddSite => self.show_add_site(ui),
             Screen::AlwaysOn => self.show_always_on(ui),
             Screen::Settings => self.show_settings(ui),
+            Screen::Help => self.show_help(ui),
         });
     }
 }
@@ -793,6 +828,7 @@ impl McprsApp {
                     (Screen::AddSite, "➕ Add a site"),
                     (Screen::AlwaysOn, "🗓 Always-on"),
                     (Screen::Settings, "⚙ Settings"),
+                    (Screen::Help, "❓ Help"),
                 ];
                 for (screen, label) in nav {
                     ui.selectable_value(&mut self.screen, *screen, *label);
@@ -1027,7 +1063,14 @@ impl McprsApp {
                     let write_res = std::fs::create_dir_all(path.parent().unwrap_or(&home()))
                         .map_err(|e| e.to_string())
                         .and_then(|_| {
-                            std::fs::write(&path, serde_json::to_string_pretty(&bot).unwrap_or_default())
+                            {
+                                let routines: Vec<Routine> = load::<Vec<Routine>>("routines.json")
+                                    .into_iter()
+                                    .filter(|r| r.bot == bot.name)
+                                    .collect();
+                                let bundle = serde_json::json!({"mcprs_export_version": 1, "bot": bot, "routines": routines});
+                                std::fs::write(&path, serde_json::to_string_pretty(&bundle).unwrap_or_default())
+                            }
                                 .map_err(|e| e.to_string())
                         });
                     match write_res {
@@ -1083,29 +1126,59 @@ impl McprsApp {
             let last_map: HashMap<String, u64> = load("daemon_state.json");
             if self.routines.is_empty() {
                 ui.label("No routines for this bot yet — Routines → New routine (or a template in the editor).");
-            }
-            let bot_hex = bot_color_hex(&bot);
-            for r in &self.routines {
-                let rc = c32_of_hex(if r.color.is_empty() { &bot_hex } else { &r.color });
-                let last_dt = last_map.get(&r.name).and_then(|e| chrono::TimeZone::timestamp_opt(&chrono::Local, *e as i64, 0).single());
-                let next = engine::next_run(r, last_dt, engine::now_local())
-                    .map(|d| d.format("%a %H:%M").to_string())
-                    .unwrap_or_else(|| "—".into());
-                let approved = crate::routine_approved(r);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").color(rc).size(16.0));
-                    ui.label(RichText::new(&r.name).strong());
-                    ui.label(engine::describe_schedule(r));
-                    ui.label(format!("next: {next}"));
-                    ui.label(
-                        RichText::new(if approved { "✓ approved" } else { "⚠ needs review" })
-                            .small()
-                            .color(if approved { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(232, 180, 90) }),
-                    );
+            } else {
+                let today = engine::now_local().date_naive();
+                let now = engine::now_local();
+                let mut due_today: Vec<(&Routine, chrono::DateTime<chrono::Local>)> = Vec::new();
+                let mut earliest: Option<(String, String)> = None;
+                for r in &self.routines {
                     if !r.enabled {
-                        ui.label(RichText::new("disabled").small().color(Color32::from_rgb(145, 155, 175)));
+                        continue;
                     }
-                });
+                    let last_dt = last_map.get(&r.name).and_then(|e| chrono::TimeZone::timestamp_opt(&chrono::Local, *e as i64, 0).single());
+                    let next_dt = engine::next_run(r, last_dt, now);
+                    let is_today = engine::is_due(r, last_dt, now)
+                        || next_dt.map(|d| d.date_naive() == today).unwrap_or(false);
+                    if is_today {
+                        if let Some(d) = next_dt {
+                            due_today.push((r, d));
+                        }
+                    } else if let Some(d) = next_dt {
+                        let label = d.format("%a %m-%d %H:%M").to_string();
+                        let replace = match &earliest {
+                            None => true,
+                            Some((_, cur)) => label < *cur,
+                        };
+                        if replace {
+                            earliest = Some((r.name.clone(), label));
+                        }
+                    }
+                }
+                if due_today.is_empty() {
+                    let next_txt = match &earliest {
+                        Some((n, when)) => format!(" Next up: {n} ({when})."),
+                        None => String::new(),
+                    };
+                    ui.label(format!("No routines due today.{next_txt} Full list in 🔁 Routines."));
+                } else {
+                    let bot_hex = bot_color_hex(&bot);
+                    for (r, next_dt) in &due_today {
+                        let rc = c32_of_hex(if r.color.is_empty() { &bot_hex } else { &r.color });
+                        let next = next_dt.format("%H:%M").to_string();
+                        let approved = crate::routine_approved(r);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").color(rc).size(16.0));
+                            ui.label(RichText::new(&r.name).strong());
+                            ui.label(engine::describe_schedule(r));
+                            ui.label(format!("next: {next}"));
+                            ui.label(
+                                RichText::new(if approved { "✓ approved" } else { "⚠ needs review" })
+                                    .small()
+                                    .color(if approved { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(232, 180, 90) }),
+                            );
+                        });
+                    }
+                }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1449,6 +1522,9 @@ impl McprsApp {
         ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Connections");
             let Some(bot) = self.bot().cloned() else { ui.label("No bot selected."); return; };
+            if bot.connections.is_empty() {
+                ui.label("No connections yet — click a Popular preset below (one click adds it), or fill the form at the bottom. The built-in cofi connection is a good first test: it needs no account.");
+            }
             let color = c32_of_hex(&bot_color_hex(&bot));
             for conn in &bot.connections {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1719,6 +1795,9 @@ impl McprsApp {
 
     fn show_tools(&mut self, ui: &mut egui::Ui) {
         ui.heading("Tools — every tool on every connection, with forms");
+        if self.tools_list.is_empty() {
+            ui.label("Pick a connection, press Fetch tools (or Test in Connections to cache schemas) — then pick a tool to open its form.");
+        }
         let Some(bot) = self.bot().cloned() else {
             ui.label("No bot.");
             return;
@@ -2346,7 +2425,11 @@ impl McprsApp {
             .find(|x| x.name == self.selected_routine)
             .cloned()
         else {
-            ui.label("Pick a routine above.");
+            if self.routines.is_empty() {
+                ui.label("No routines yet — create one above (or start from a template), then add steps here.");
+            } else {
+                ui.label("Pick a routine above.");
+            }
             return;
         };
         ui.heading(format!("Routine: {}", r.name));
@@ -2411,6 +2494,24 @@ impl McprsApp {
                 }
                 self.save_routines_all();
                 self.status = "Approved — the daemon may now run this unattended. Any later edit flips it back to needs-review.".into();
+            }
+            if ui.button("⧉ Duplicate routine").clicked() {
+                let mut copy = r.clone();
+                let base = format!("{}-copy", r.name);
+                let mut candidate = base.clone();
+                let mut n = 2;
+                while self.routines.iter().any(|x| x.name == candidate) {
+                    candidate = format!("{base}-{n}");
+                    n += 1;
+                }
+                copy.name = candidate.clone();
+                copy.approval_state = "needs_review".to_string();
+                copy.approval_hash = String::new();
+                self.routines.push(copy);
+                self.save_routines_all();
+                self.selected_routine = candidate.clone();
+                self.sync_schedule_editors();
+                self.status = format!("Duplicated as {candidate} (needs review before the daemon runs it).");
             }
             let rname = r.name.clone();
             let bname = r.bot.clone();
@@ -2858,6 +2959,48 @@ impl McprsApp {
         });
     }
 
+    fn show_help(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("❓ Help — MCPrs shortcuts & concepts");
+            let section = |ui: &mut egui::Ui, title: &str, body: &[&str]| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(title).strong().size(16.0).color(self.bot_color()));
+                for line in body {
+                    ui.label(*line);
+                }
+            };
+            section(ui, "⌨ Keyboard shortcuts", &[
+                "Cmd/Ctrl + 1…9 — jump to Bot package, Ask, Tasks, Connections, Tools, Songs, Routines, Runs, Settings",
+                "Cmd/Ctrl + , — Settings",
+                "Cmd/Ctrl + + / − / 0 — zoom the whole UI (egui default)",
+                "Esc closes menus; scroll everywhere works with mouse/trackpad.",
+            ]);
+            section(ui, "🚀 First success (no account needed)", &[
+                "Follow the checklist on 🏠 Bot package: create a bot → model ready (Settings; pull one in-app if needed) → draft a task in ✅ Tasks.",
+                "Tasks draft with your local or hosted model, then ⬆ Share / send… copies, saves (.md/.html/.docx/.pptx/.xlsx/.csv), prints, or emails it — your OS apps do the sending, no platform OAuth.",
+            ]);
+            section(ui, "🎨 Bot packages", &[
+                "Each bot has a display name, icon, identity color, tagline, system prompt, daily focus and rotating topics. Everything saves via 💾 Save package (topics included — watch for ● unsaved changes). Pause stops its daemon routines.",
+            ]);
+            section(ui, "🔌 Connections & presets", &[
+                "Popular presets are one click in Connections. Green tier = official hosted sign-in (click Sign in). Amber community servers run locally via npx/uvx and need env vars named on their card. Test caches the tool schemas for instant offline planning.",
+                "Token-env connections read the token from your shell environment — the always-on daemon (launchd) won't have it, so prefer browser sign-in for anything unattended.",
+            ]);
+            section(ui, "🔁 Routines & approval", &[
+                "Steps are tool calls (templates like {{steps.draft.output}}, {{bot.topic}}, {{bot.daily_focus}}) or LLM drafts. ⚠ Needs review means the daemon skips the routine until you press Approve — any edit flips it back, by design.",
+                "Use 🔍 Dry-run before approving: it renders everything and verifies connection/tool wiring without calling anything.",
+            ]);
+            section(ui, "📅 Calendar", &[
+                "Overview → ⬇ Export .ics calendar writes a calendar of your routines + recent runs: import it once on iOS/Android/Windows. Settings → Serve calendar feed gives a subscription URL (keep it secret) that the always-on daemon serves on your LAN.",
+            ]);
+            section(ui, "🛠 Troubleshooting", &[
+                "Ollama not responding? Start it with `ollama serve`, check Settings → Load Ollama models. A configured-but-missing model falls back to an installed chat model (warning shown in Settings).",
+                "Token stored: 'file fallback' in Connections means the macOS Keychain was unavailable; the token sits in a 0600 file — still never printed. Re-running Sign in re-offers Keychain storage.",
+                "Daemon logs and state live in ~/.grok-connect-bot (Settings → Open). CLI doctor: mcprs doctor <bot>. Full docs: README + docs/ in the repo.",
+            ]);
+        });
+    }
+
     fn show_settings(&mut self, ui: &mut egui::Ui) {
         ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Settings — model & provider");
@@ -2993,6 +3136,38 @@ impl McprsApp {
                         }
                     });
             }
+            ui.horizontal(|ui| {
+                ui.label("Theme:");
+                egui::ComboBox::from_id_salt("theme_picker")
+                    .selected_text(self.set_theme.clone())
+                    .show_ui(ui, |ui| {
+                        for th in ["dark", "light", "system"] {
+                            ui.selectable_value(&mut self.set_theme, th.to_string(), th);
+                        }
+                    });
+                ui.label("UI scale:");
+                ui.add(egui::Slider::new(&mut self.set_font_scale, 0.85..=1.45).text("font size"));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.set_notifications, "Notify when a routine finishes or fails (macOS/Linux)");
+                ui.checkbox(&mut self.set_feed, "Serve calendar feed (.ics subscription URL)");
+                ui.label("port:");
+                ui.add(egui::TextEdit::singleline(&mut self.set_feed_port).desired_width(70.0));
+            });
+            if self.set_feed {
+                match crate::calendar_feed_url(&self.selected_bot.clone()) {
+                    Some(url) => {
+                        ui.label(RichText::new(format!("Feed URL (keep secret — anyone with it can read this bot's calendar): {url}")).small().monospace());
+                        if ui.button("📋 Copy feed URL").clicked() {
+                            ui.ctx().copy_text(url);
+                            self.status = "Feed URL copied.".into();
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("Feed URL appears after Save (a token is generated then). The daemon serves it only while always-on is running.").small().color(Color32::from_rgb(145, 155, 175)));
+                    }
+                }
+            }
             if self.set_kind == "ollama"
                 && self.models_checked
                 && !self.set_model.trim().is_empty()
@@ -3011,6 +3186,12 @@ impl McprsApp {
                 .button(RichText::new("💾 Save settings").strong())
                 .clicked()
             {
+                let cur = load_settings();
+                let token = if self.set_feed {
+                    crate::ensure_calendar_token()
+                } else {
+                    cur.calendar_token.clone()
+                };
                 let s = Settings {
                     version: 2,
                     provider_kind: self.set_kind.clone(),
@@ -3019,9 +3200,16 @@ impl McprsApp {
                     model: self.set_model.clone(),
                     api_key_env: self.set_key_env.clone(),
                     default_bot: self.selected_bot.clone(),
+                    notifications: self.set_notifications,
+                    theme: self.set_theme.clone(),
+                    font_scale: self.set_font_scale,
+                    calendar_feed: self.set_feed,
+                    calendar_port: self.set_feed_port.trim().parse().unwrap_or(8787),
+                    calendar_token: token,
                 };
                 match save_settings(&s) {
                     Ok(()) => {
+                        apply_appearance(ui.ctx(), &self.set_theme, self.set_font_scale);
                         self.effective_provider = provider_config().describe();
                         self.status =
                             format!("Settings saved. Effective: {}", self.effective_provider);
@@ -3166,12 +3354,27 @@ fn render_md(ui: &mut egui::Ui, md: &str, accent: Color32) {
     }
 }
 
+fn apply_appearance(ctx: &Context, theme: &str, font_scale: f32) {
+    let scale = if font_scale <= 0.0 { 1.0 } else { font_scale };
+    ctx.set_pixels_per_point(scale);
+    let light = match theme {
+        "light" => true,
+        "system" => ctx.system_theme() == Some(egui::Theme::Light),
+        _ => false,
+    };
+    ctx.set_visuals(if light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    });
+}
+
 pub fn run(initial_bot: Option<String>) -> Result<(), Box<dyn Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MCPrs")
             .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([760.0, 520.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

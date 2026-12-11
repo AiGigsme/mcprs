@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 — P2 polish sprint
+- **OS notifications** when routines finish/fail (Settings toggle, macOS Notification Center / Linux notify-send).
+- **❓ Help panel** with shortcuts (Cmd/Ctrl+1–9 sections, Cmd+, Settings — now actually implemented) and concept guides.
+- **Theme/font settings**: dark/light/system + UI scale slider, applied live and persisted.
+- **Calendar LAN feed**: opt-in daemon-served `.ics` subscription URL (tokenized path, Settings/Always-on aware) alongside the one-time export (`mcprs calendar feed on|off|url`).
+- **Routine duplicate** (GUI + `routine clone`), bot export now bundles routines (import restores them as needs-review; legacy bare-bot exports still import).
+- **Update check** in Settings against GitHub Releases (manual download, no silent installs).
+- Empty-state guidance (Connections/Tools/Routines), Overview "Today" now lists only due-today routines, smaller minimum window (760×520).
+- CI gains a Linux job (fmt/clippy/tests) so signal flows even when macOS runners are capacity-starved; CONTRIBUTING + issue templates added.
+
+
 ## 1.3.0 — P1 trust & polish sprint
 - **Ask runs the exact approved plan** (GUI preview → Run executes those calls verbatim via `execute_approved_plan`, re-validated; no silent re-plan).
 - **Validation instead of silent defaults:** routine-step JSON errors refuse the add with the parse error; generic tool forms validate required/integer/number/object fields before running.

@@ -326,6 +326,25 @@ pub struct Settings {
     pub api_key_env: String,
     #[serde(default)]
     pub default_bot: String,
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    #[serde(default)]
+    pub theme: String, // dark | light | system
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+    #[serde(default)]
+    pub calendar_feed: bool,
+    #[serde(default = "default_calendar_port")]
+    pub calendar_port: u32,
+    #[serde(default)]
+    pub calendar_token: String,
+}
+
+fn default_font_scale() -> f32 {
+    1.0
+}
+fn default_calendar_port() -> u32 {
+    8787
 }
 
 impl Default for Settings {
@@ -338,6 +357,12 @@ impl Default for Settings {
             model: String::new(),
             api_key_env: "OPENAI_API_KEY".to_string(),
             default_bot: String::new(),
+            notifications: true,
+            theme: "dark".to_string(),
+            font_scale: 1.0,
+            calendar_feed: false,
+            calendar_port: 8787,
+            calendar_token: String::new(),
         }
     }
 }
@@ -1108,6 +1133,147 @@ struct RetryState {
     next_try: HashMap<String, u64>,
 }
 
+/// Best-effort OS notification (macOS Notification Center via
+/// osascript, Linux notify-send). Failures are silent by design.
+pub fn notify_user(title: &str, body: &str) {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .arg(title)
+            .arg(body)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (title, body);
+    }
+}
+
+pub fn ensure_calendar_token() -> String {
+    let mut s = load_settings();
+    if s.calendar_token.is_empty() {
+        let mut buf = [0u8; 16];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let _ = f.read_exact(&mut buf);
+        } else {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            buf = secs.to_le_bytes().repeat(2)[..16]
+                .try_into()
+                .unwrap_or([0u8; 16]);
+        }
+        s.calendar_token = buf.iter().map(|b| format!("{b:02x}")).collect();
+        let _ = save_settings(&s);
+    }
+    s.calendar_token
+}
+
+pub fn lan_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+pub fn calendar_feed_url(bot_name: &str) -> Option<String> {
+    let s = load_settings();
+    if !s.calendar_feed || s.calendar_token.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "http://{}:{}/mcprs/{}-{}.ics",
+        lan_ip(),
+        s.calendar_port,
+        bot_name,
+        s.calendar_token
+    ))
+}
+
+/// Serve this bot's .ics on the LAN for calendar-app subscriptions.
+/// Read-only, token-in-path capability URL (see PRESETS_AND_CALENDAR.md).
+fn start_calendar_feed(bot_name: String) {
+    let settings = load_settings();
+    let port = settings.calendar_port;
+    let token = ensure_calendar_token();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let listener = match std::net::TcpListener::bind(format!("0.0.0.0:{port}")) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[calendar-feed] bind :{port} failed: {e}");
+                return;
+            }
+        };
+        eprintln!("[calendar-feed] serving mcprs-{bot_name}.ics on :{port}");
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let bot_c = bot_name.clone();
+            let tok_c = token.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let expected = format!("/mcprs/{bot_c}-{tok_c}.ics");
+                if path == expected {
+                    let (status, body) = match find_bot(&bot_c) {
+                        Ok(bot) => {
+                            let routines: Vec<Routine> = load("routines.json");
+                            let runs = engine::load_runs(&home());
+                            (
+                                "200 OK",
+                                engine::render_ics(&bot, &routines, &runs, engine::now_local()),
+                            )
+                        }
+                        Err(_) => ("404 Not Found", String::new()),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.0 {status}\r\nContent-Type: text/calendar; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                    );
+                }
+            });
+        }
+    });
+}
+
 fn daemon_loop(
     bot_name: &str,
     bot0: &Bot,
@@ -1123,6 +1289,9 @@ fn daemon_loop(
                 held.insert(conn.name.clone(), c);
             }
         }
+    }
+    if load_settings().calendar_feed {
+        start_calendar_feed(bot_name.to_string());
     }
     let mut last: HashMap<String, u64> = load("daemon_state.json");
     let mut retry: RetryState = load("daemon_retry.json");
@@ -1174,6 +1343,16 @@ fn daemon_loop(
             let _ = engine::append_run(&home(), &record);
             if record.status == "failed" {
                 println!("[daemon] {} FAILED: {}", r.name, record.error);
+                if load_settings().notifications {
+                    notify_user(
+                        &format!("MCPrs · {} failed", r.name),
+                        &format!(
+                            "{}: {}",
+                            bot.title(),
+                            record.error.chars().take(160).collect::<String>()
+                        ),
+                    );
+                }
                 let attempts = retry.attempts.entry(r.name.clone()).or_insert(0);
                 *attempts += 1;
                 if *attempts <= r.retries {
@@ -1202,6 +1381,12 @@ fn daemon_loop(
                 retry.attempts.remove(&r.name);
                 retry.next_try.remove(&r.name);
                 last.insert(r.name.clone(), now_epoch);
+                if load_settings().notifications {
+                    notify_user(
+                        &format!("MCPrs · {} done", r.name),
+                        &format!("{} finished successfully.", bot.title()),
+                    );
+                }
             }
             let _ = save("daemon_state.json", &last);
             let _ = save("daemon_retry.json", &retry);
@@ -1521,7 +1706,46 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                 path.display()
             ));
         }
-        return Err("use: calendar export <bot>".into());
+        if sub == "feed" {
+            let what = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let mut s = load_settings();
+            match what {
+                "on" => {
+                    // Generate/persist the token FIRST, then reload so
+                    // this save doesn't overwrite it with a stale snapshot.
+                    let token = ensure_calendar_token();
+                    let mut s = load_settings();
+                    s.calendar_feed = true;
+                    s.calendar_token = token;
+                    save_settings(&s)?;
+                    let _bot_name = args
+                        .get(3)
+                        .cloned()
+                        .unwrap_or_else(|| s.default_bot.clone());
+                    return Ok(format!(
+                        "Calendar feed on (port {}). Restart the daemon to start serving — it binds at daemon startup. URL for a bot: mcprs calendar feed url <bot>",
+                        s.calendar_port
+                    ));
+                }
+                "off" => {
+                    s.calendar_feed = false;
+                    save_settings(&s)?;
+                    return Ok(
+                        "Calendar feed off. (Restart the daemon to stop the listener.)".into(),
+                    );
+                }
+                "url" => {
+                    let bot_name = args.get(3).ok_or("use: calendar feed url <bot>")?;
+                    find_bot(bot_name)?;
+                    return Ok(match calendar_feed_url(bot_name) {
+                        Some(u) => format!("Subscribe this URL in your calendar app (LAN only, keep it secret — it is a capability link):\n{u}"),
+                        None => "Feed is disabled or has no token. Enable: mcprs calendar feed on".into(),
+                    });
+                }
+                _ => return Err("use: calendar feed on|off|url <bot>".into()),
+            }
+        }
+        return Err("use: calendar export <bot> | calendar feed on|off|url <bot>".into());
     }
     if args.first().map(|s| s.as_str()) == Some("task") {
         let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -2050,6 +2274,7 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                 | Some("approve")
                 | Some("llm-step")
                 | Some("dry-run")
+                | Some("clone")
         )
     {
         let action = args.get(1).unwrap().clone();
@@ -2058,6 +2283,11 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             .ok_or("use: routine schedule|enable|disable|approve|llm-step|dry-run <name> ...")?
             .clone();
         let mut list: Vec<Routine> = load("routines.json");
+        let mut cloned_routine: Option<Routine> = None;
+        let clone_target_exists = args
+            .get(3)
+            .map(|n| list.iter().any(|x| &x.name == n))
+            .unwrap_or(false);
         let r = list
             .iter_mut()
             .find(|r| r.name == name)
@@ -2131,6 +2361,20 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                 });
                 engine::mark_edited(r);
             }
+            "clone" => {
+                let new_name = args
+                    .get(3)
+                    .cloned()
+                    .ok_or("use: routine clone <name> <new-name>")?;
+                if clone_target_exists {
+                    return Err(format!("routine {new_name} already exists"));
+                }
+                let mut copy = r.clone();
+                copy.name = new_name;
+                copy.approval_state = "needs_review".to_string();
+                copy.approval_hash = String::new();
+                cloned_routine = Some(copy);
+            }
             "dry-run" => {
                 save("routines.json", &list)?;
                 let found = list.iter().find(|x| x.name == name).cloned();
@@ -2142,6 +2386,14 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                 return Err("unreachable".into());
             }
             _ => unreachable!(),
+        }
+        if let Some(copy) = cloned_routine.take() {
+            let new_name = copy.name.clone();
+            list.push(copy);
+            save("routines.json", &list)?;
+            return Ok(format!(
+                "Cloned {name} → {new_name} (needs review before the daemon runs it unattended)"
+            ));
         }
         let msg = format!(
             "routine {name}: {} schedule={} approval={} enabled={}",
@@ -2273,19 +2525,29 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         }
         ["bot", "export", name, ..] => {
             let bot = find_bot(name)?;
+            let routines: Vec<Routine> = load::<Vec<Routine>>("routines.json")
+                .into_iter()
+                .filter(|r| &r.bot == name)
+                .collect();
             let default_path = home().join("exports").join(format!("{name}.json"));
             let path = args.get(3).map(PathBuf::from).unwrap_or(default_path);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
             }
+            let bundle = serde_json::json!({
+                "mcprs_export_version": 1,
+                "bot": bot,
+                "routines": routines,
+            });
             std::fs::write(
                 &path,
-                serde_json::to_string_pretty(&bot).unwrap_or_default(),
+                serde_json::to_string_pretty(&bundle).unwrap_or_default(),
             )
             .map_err(|e| format!("{e}"))?;
-            let n_conns = bot.connections.len();
             Ok(format!(
-                "Bot {name} exported ({n_conns} connection(s), tool caches kept) → {}. Import anywhere with: mcprs bot import {}",
+                "Bot {name} exported ({} connection(s), {} routine(s)) → {}. Import anywhere with: mcprs bot import {}",
+                bot.connections.len(),
+                bundle["routines"].as_array().map(|a| a.len()).unwrap_or(0),
                 path.display(),
                 path.display()
             ))
@@ -2293,8 +2555,23 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         ["bot", "import", path_str, ..] => {
             let text = std::fs::read_to_string(path_str)
                 .map_err(|e| format!("cannot read {path_str}: {e}"))?;
-            let mut imported: Bot =
+            let value: serde_json::Value =
                 serde_json::from_str(&text).map_err(|e| format!("not a bot export: {e}"))?;
+            // Bundle format {bot, routines} or legacy bare Bot.
+            let (mut imported, imported_routines): (Bot, Vec<Routine>) =
+                if let Some(bot_v) = value.get("bot") {
+                    let b: Bot = serde_json::from_value(bot_v.clone())
+                        .map_err(|e| format!("exported bot is invalid: {e}"))?;
+                    let rs: Vec<Routine> = value
+                        .get("routines")
+                        .and_then(|r| serde_json::from_value(r.clone()).ok())
+                        .unwrap_or_default();
+                    (b, rs)
+                } else {
+                    let b: Bot = serde_json::from_value(value.clone())
+                        .map_err(|e| format!("not a bot export: {e}"))?;
+                    (b, vec![])
+                };
             if imported.name.is_empty() || imported.name.contains(char::is_whitespace) {
                 return Err("imported bot has no valid name".into());
             }
@@ -2308,8 +2585,26 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             let final_name = imported.name.clone();
             list.push(imported);
             save("bots.json", &list)?;
+            let mut all_routines: Vec<Routine> = load("routines.json");
+            let mut imported_count = 0;
+            for mut r in imported_routines {
+                r.bot = final_name.clone();
+                r.approval_state = "needs_review".to_string();
+                r.approval_hash = String::new();
+                let rbase = r.name.clone();
+                let mut rn = 2;
+                while all_routines.iter().any(|x| x.name == r.name) {
+                    r.name = format!("{rbase}-{rn}");
+                    rn += 1;
+                }
+                all_routines.push(r);
+                imported_count += 1;
+            }
+            if imported_count > 0 {
+                save("routines.json", &all_routines)?;
+            }
             Ok(format!(
-                "Imported bot as {final_name}. Next: mcprs connect cache {final_name} (refreshes tool lists), then sign in where needed: mcprs login {final_name} <connection>"
+                "Imported bot as {final_name} with {imported_count} routine(s) (imported routines need review before the daemon runs them). Next: mcprs connect cache {final_name}, then sign in where needed: mcprs login {final_name} <connection>"
             ))
         }
         ["bot", "delete", name, ..] => {

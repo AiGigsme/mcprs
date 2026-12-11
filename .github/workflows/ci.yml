@@ -14,3 +14,19 @@ jobs:
       - run: cargo test --manifest-path grok-shared/Cargo.toml
       - run: cargo clippy -- -D warnings
       - run: cargo test
+  # Linux job: fast, plentiful runners — keeps a green signal flowing
+  # even when macOS hosted runners are capacity-starved.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libegl1-mesa-dev
+      - run: cargo fmt --check
+      - run: cargo fmt --manifest-path grok-shared/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path grok-shared/Cargo.toml -- -D warnings
+      - run: cargo test --manifest-path grok-shared/Cargo.toml
+      - run: cargo clippy -- -D warnings
+      - run: cargo test
