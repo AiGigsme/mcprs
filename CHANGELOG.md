@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.1 — Windows portability fixes (verified on a real Windows PC)
+- `home()` and KB lookup now fall back to `USERPROFILE` on Windows (no `HOME` env there — state previously landed in `./.grok-connect-bot` relative to cwd).
+- CSPRNG on Windows via `BCryptGenRandom` (PKCE verifiers/state and calendar tokens previously fell back to time-derived bytes without `/dev/urandom`).
+- Verified on Windows 10 (x86_64): full test suite incl. e2e, release build, `--check`, daemon + calendar-feed smoke (200/404), and GUI launch in the interactive session. Windows CI job remains in the pipeline.
+
+
 ## 1.6.0 — raise-the-floor sprint (Windows CI, e2e tests, confidential OAuth, state backup)
 - **Windows CI job** added alongside macOS + Linux (both previous jobs unaffected).
 - **Confidential OAuth clients supported** (`client_secret_env`): Google Calendar's official MCP is now actually usable — create a Desktop-type Google OAuth client, set Client id + Client secret env on the connection, Sign in. Preset notes updated.

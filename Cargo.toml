@@ -1,6 +1,6 @@
 [package]
 name = "grok-connect-bot"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 description = "MCPrs — local-first MCP bot packages: connect bots to MCP servers, retune them daily in a color-coded GUI, run durable routines via daemon"
 license = "MIT"
