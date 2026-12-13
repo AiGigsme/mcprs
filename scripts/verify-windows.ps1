@@ -41,6 +41,13 @@ if (-not $SkipRefresh) {
     curl.exe -sS -L -o "$env:TEMP\mcprs2.zip" https://github.com/AiGigsme/mcprs/archive/refs/heads/main.zip
     if ($LASTEXITCODE -ne 0) { Write-Output "FAIL curl exit=$LASTEXITCODE"; $fail = 1 }
     Expand-Archive -Force -Path "$env:TEMP\mcprs2.zip" -DestinationPath "$env:USERPROFILE\mcprs-src"
+    # Zip-timestamp trap: GitHub zips carry commit-time mtimes, which can be
+    # OLDER than artifacts already in target/ — Cargo's mtime fingerprints then
+    # skip changed path-deps (e.g. grok-shared) and silently link stale code
+    # (measured 2026-12-13: kb_dir fallback compiled green on macOS, yet the
+    # Windows binary/test still ran the old relative-"knowledge" code).
+    # Touching all Rust sources forces the refreshed code to recompiled.
+    Get-ChildItem "$env:USERPROFILE\mcprs-src\mcprs-main" -Recurse -Include *.rs,*.toml | ForEach-Object { $_.LastWriteTime = Get-Date }
 }
 
 Set-Location $Repo

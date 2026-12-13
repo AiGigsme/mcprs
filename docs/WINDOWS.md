@@ -41,6 +41,23 @@ $env:CARGO_BUILD_JOBS = "2"
 
 ## Source refresh (keeps the warm target/)
 
+> **Zip-timestamp trap (measured 2026-12-13):** GitHub zips carry commit-time
+> mtimes. If those are *older* than the artifacts already in `target/`, Cargo's
+> mtime fingerprints consider path-dependencies (e.g. `grok-shared`) unchanged
+> and link the **stale** rlib — the binary then silently runs old code while
+> the refreshed sources sit on disk (this bit the 1.6.2 KB-fallback fix: green
+> on macOS, stale on the PC until sources were touched). After every
+> `Expand-Archive`, touch the Rust sources so refreshed code recompiles:
+>
+> ```powershell
+> Get-ChildItem "$env:USERPROFILE\mcprs-src\mcprs-main" -Recurse -Include *.rs,*.toml |
+>   ForEach-Object { $_.LastWriteTime = Get-Date }
+> ```
+>
+> `scripts/verify-windows.ps1` does this for you. Symptom to watch for: a fix
+> that passes tests on macOS but whose binary misbehaves on the PC with no
+> rebuild error anywhere.
+
 ```powershell
 curl.exe -sS -L -o "$env:TEMP\mcprs2.zip" https://github.com/AiGigsme/mcprs/archive/refs/heads/main.zip
 Expand-Archive -Force -Path "$env:TEMP\mcprs2.zip" -DestinationPath "$env:USERPROFILE\mcprs-src"
