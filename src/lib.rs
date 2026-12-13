@@ -82,6 +82,10 @@ pub struct Conn {
     /// Static OAuth client_id for servers without dynamic registration.
     #[serde(default)]
     pub client_id: String,
+    /// Env var *name* holding the OAuth client secret for confidential
+    /// clients (e.g. Google). The secret value is never stored.
+    #[serde(default)]
+    pub client_secret_env: String,
     /// On-disk cache of this connection's discovered tools (schemas as
     /// returned by tools/list at fetch time). Ask/planning reads the
     /// cache first so the UI is instant and works offline; `connect
@@ -109,6 +113,7 @@ impl Default for Conn {
             enabled: true,
             env_names: vec![],
             client_id: String::new(),
+            client_secret_env: String::new(),
             tool_cache: None,
         }
     }
@@ -365,6 +370,129 @@ impl Default for Settings {
             calendar_token: String::new(),
         }
     }
+}
+
+/// Minimal reader for stored (method 0) ZIPs — enough for archives
+/// produced by export_state_zip (our own writer). Rejects anything else.
+fn read_stored_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    let rd16 = |b: &[u8], i: usize| -> Result<u16, String> {
+        b.get(i..i + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .ok_or_else(|| "truncated zip".to_string())
+    };
+    let rd32 = |b: &[u8], i: usize| -> Result<u32, String> {
+        b.get(i..i + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            .ok_or_else(|| "truncated zip".to_string())
+    };
+    while off + 4 <= bytes.len() {
+        let sig = rd32(bytes, off)?;
+        if sig != 0x04034b50 {
+            break; // central directory or end record
+        }
+        let method = rd16(bytes, off + 8)?;
+        if method != 0 {
+            return Err(
+                "unsupported zip: only stored entries from mcprs state export are supported".into(),
+            );
+        }
+        let comp = rd32(bytes, off + 18)? as usize;
+        let nlen = rd16(bytes, off + 26)? as usize;
+        let elen = rd16(bytes, off + 28)? as usize;
+        let name_start = off + 30;
+        let data_start = name_start + nlen + elen;
+        let name = String::from_utf8_lossy(
+            bytes
+                .get(name_start..name_start + nlen)
+                .ok_or("truncated zip")?,
+        )
+        .to_string();
+        let data = bytes
+            .get(data_start..data_start + comp)
+            .ok_or("truncated zip")?
+            .to_vec();
+        out.push((name, data));
+        off = data_start + comp;
+    }
+    if out.is_empty() {
+        return Err("not a zip archive (or empty)".into());
+    }
+    Ok(out)
+}
+
+/// Export portable state (bots, routines, tasks, settings, runs) as a
+/// stored ZIP. OAuth tokens are NEVER included; the calendar feed
+/// token is stripped from the settings copy.
+pub fn export_state_zip(path: &std::path::Path) -> Result<PathBuf, String> {
+    if !home().join("bots.json").exists() {
+        return Err("no state to export yet (no bots.json in the state folder)".into());
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["bots.json", "routines.json", "tasks.json", "runs.jsonl"] {
+        if let Ok(bytes) = std::fs::read(home().join(name)) {
+            entries.push((name.to_string(), bytes));
+        }
+    }
+    let mut settings = load_settings();
+    settings.calendar_token = String::new();
+    entries.push((
+        "settings.json".to_string(),
+        serde_json::to_string_pretty(&settings)
+            .map_err(|e| format!("{e}"))?
+            .into_bytes(),
+    ));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
+    }
+    std::fs::write(path, crate::docs::zip_store_owned(&entries)).map_err(|e| format!("{e}"))?;
+    Ok(path.to_path_buf())
+}
+
+/// Import a state ZIP from export_state_zip. Only allowlisted entry
+/// names are written; previous files are backed up first.
+pub fn import_state_zip(path: &std::path::Path) -> Result<String, String> {
+    const ALLOW: [&str; 5] = [
+        "bots.json",
+        "routines.json",
+        "tasks.json",
+        "settings.json",
+        "runs.jsonl",
+    ];
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let entries = read_stored_zip(&bytes)?;
+    for (name, _) in &entries {
+        if !ALLOW.contains(&name.as_str()) || name.contains('/') || name.contains("\\") {
+            return Err(format!(
+                "refusing unexpected entry '{name}' in state archive"
+            ));
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = home().join("backups").join(format!("pre-import-{secs}"));
+    std::fs::create_dir_all(&backup).map_err(|e| format!("{e}"))?;
+    let mut written = Vec::new();
+    for (name, data) in &entries {
+        let dest = home().join(name);
+        if dest.exists() {
+            let _ = std::fs::copy(&dest, backup.join(name));
+        }
+        let tmp = home().join(format!(".{name}.import-tmp"));
+        std::fs::write(&tmp, data).map_err(|e| format!("{e}"))?;
+        std::fs::rename(&tmp, &dest).map_err(|e| format!("{e}"))?;
+        written.push(name.clone());
+    }
+    Ok(format!(
+        "Imported {} file(s) ({}) from {}. Previous state backed up to {}. OAuth tokens were not part of the archive — sign in again where needed.",
+        written.len(),
+        written.join(", "),
+        path.display(),
+        backup.display()
+    ))
 }
 
 pub fn load_settings() -> Settings {
@@ -1633,6 +1761,8 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             url: Some(url.clone()),
             token_env: arg_after(args, "--token-env"),
             auth: "token".into(),
+            client_id: arg_after(args, "--client-id").unwrap_or_default(),
+            client_secret_env: arg_after(args, "--client-secret-env").unwrap_or_default(),
             ..Default::default()
         });
         save("bots.json", &list)?;
@@ -1690,6 +1820,27 @@ fn run_cli(args: &[String]) -> Result<String, String> {
         });
         save("bots.json", &list)?;
         return Ok(format!("Bot {bot} now has {name} at {url} (sign-in OAuth, no API key). Next: grok-connect-bot login {bot} {name}"));
+    }
+    if args.first().map(|s| s.as_str()) == Some("state") {
+        let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        match sub {
+            "export" => {
+                let path = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home().join("exports").join("mcprs-state.zip"));
+                let written = export_state_zip(&path)?;
+                return Ok(format!(
+                    "State exported → {} (bots/routines/tasks/settings/runs; OAuth tokens are never included).",
+                    written.display()
+                ));
+            }
+            "import" => {
+                let path = args.get(2).ok_or("use: state import <zip-path>")?;
+                return import_state_zip(std::path::Path::new(path));
+            }
+            _ => return Err("use: state export [path] | state import <path>".into()),
+        }
     }
     if args.first().map(|s| s.as_str()) == Some("calendar") {
         // calendar export <bot> — write a subscribable .ics for this bot.
@@ -2219,7 +2370,31 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                             Some(c0.client_id.clone())
                         }
                     });
-                    return oauth::login_with_client(&home(), bot, conn_name, &url, cid.as_deref());
+                    if let Some(secret_env) = arg_after(args, "--client-secret-env") {
+                        let mut list = bots();
+                        if let Some(b) = list.iter_mut().find(|b| &b.name == bot) {
+                            if let Some(c) = b.connections.iter_mut().find(|c| &c.name == conn_name)
+                            {
+                                c.client_secret_env = secret_env;
+                            }
+                        }
+                        let _ = save("bots.json", &list);
+                    }
+                    let secret_env = arg_after(args, "--client-secret-env").or_else(|| {
+                        if c0.client_secret_env.is_empty() {
+                            None
+                        } else {
+                            Some(c0.client_secret_env.clone())
+                        }
+                    });
+                    return oauth::login_full(
+                        &home(),
+                        bot,
+                        conn_name,
+                        &url,
+                        cid.as_deref(),
+                        secret_env.as_deref(),
+                    );
                 }
             }
         }

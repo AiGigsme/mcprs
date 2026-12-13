@@ -14,6 +14,21 @@ jobs:
       - run: cargo test --manifest-path grok-shared/Cargo.toml
       - run: cargo clippy -- -D warnings
       - run: cargo test
+  # Windows job: proves the crate builds/tests on Windows too
+  # (daemon install/Keychain remain macOS features at runtime).
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo fmt --manifest-path grok-shared/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path grok-shared/Cargo.toml -- -D warnings
+      - run: cargo test --manifest-path grok-shared/Cargo.toml
+      - run: cargo clippy -- -D warnings
+      - run: cargo test
   # Linux job: fast, plentiful runners — keeps a green signal flowing
   # even when macOS hosted runners are capacity-starved.
   linux:

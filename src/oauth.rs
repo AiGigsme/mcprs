@@ -22,6 +22,10 @@ pub struct Tokens {
     pub client_id: String,
     #[serde(default)]
     pub resource: String,
+    /// Env var *name* holding the client secret for confidential
+    /// clients (e.g. Google). The secret value itself is never stored.
+    #[serde(default)]
+    pub client_secret_env: String,
 }
 
 fn now_secs() -> u64 {
@@ -289,12 +293,36 @@ pub fn register_client(reg_ep: &str, redirect: &str, scope: &str) -> Result<Stri
         .ok_or_else(|| format!("registration gave no client_id: {v}"))
 }
 
-fn post_token(token_ep: &str, form: &[(&str, &str)]) -> Result<Tokens, String> {
-    let body = form
+pub fn resolve_secret(env_name: &str) -> Option<String> {
+    if env_name.trim().is_empty() {
+        return None;
+    }
+    std::env::var(env_name.trim())
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn build_token_body(form: &[(&str, &str)], secret: Option<&str>) -> String {
+    let mut pairs: Vec<(String, String)> = form
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if let Some(s) = secret.filter(|s| !s.trim().is_empty()) {
+        pairs.push(("client_secret".into(), s.to_string()));
+    }
+    pairs
         .iter()
         .map(|(k, v)| format!("{}={}", k, url_encode(v)))
         .collect::<Vec<_>>()
-        .join("&");
+        .join("&")
+}
+
+fn post_token_with_secret(
+    token_ep: &str,
+    form: &[(&str, &str)],
+    secret: Option<&str>,
+) -> Result<Tokens, String> {
+    let body = build_token_body(form, secret);
     let v: serde_json::Value = ureq::post(token_ep)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .send_string(&body)
@@ -316,6 +344,7 @@ fn post_token(token_ep: &str, form: &[(&str, &str)]) -> Result<Tokens, String> {
         token_endpoint: token_ep.to_string(),
         client_id: String::new(),
         resource: String::new(),
+        client_secret_env: String::new(),
     })
 }
 
@@ -385,16 +414,18 @@ pub fn open_browser(url: &str) {
     let _ = r;
 }
 
-/// Login with an optional pre-registered client_id (for servers
-/// without dynamic client registration). This implements the
-/// `--client-id` the CLI advertises.
+/// Full login with an optional confidential-client secret supplied via
+/// env var *name* (e.g. Google OAuth clients: --client-id +
+/// --client-secret-env). The secret value is read at token-exchange
+/// time and never persisted.
 #[allow(clippy::ptr_arg)]
-pub fn login_with_client(
+pub fn login_full(
     home: &PathBuf,
     bot: &str,
     conn: &str,
     mcp_url: &str,
     client_id: Option<&str>,
+    client_secret_env: Option<&str>,
 ) -> Result<String, String> {
     let (endpoints, _, reg_ep, scopes) = discover(mcp_url)?;
     let (auth_ep, token_ep) = endpoints.split_once('|').ok_or("bad endpoints")?;
@@ -456,7 +487,8 @@ pub fn login_with_client(
     if code.is_empty() {
         return Err(format!("no code in callback: {first}"));
     }
-    let mut tokens = post_token(
+    let secret = client_secret_env.and_then(resolve_secret);
+    let mut tokens = post_token_with_secret(
         token_ep,
         &[
             ("grant_type", "authorization_code"),
@@ -466,7 +498,9 @@ pub fn login_with_client(
             ("code_verifier", &verifier),
             ("resource", mcp_url),
         ],
+        secret.as_deref(),
     )?;
+    tokens.client_secret_env = secret_env_string(client_secret_env);
     tokens.client_id = client_id;
     tokens.resource = mcp_url.to_string();
     let mut all = load_all(home);
@@ -485,7 +519,8 @@ pub fn force_refresh(home: &PathBuf, bot: &str, conn: &str) -> Result<Option<Str
     let Some(refresh) = &t.refresh_token else {
         return Ok(None);
     };
-    let mut next = post_token(
+    let secret = resolve_secret(&t.client_secret_env);
+    let mut next = post_token_with_secret(
         &t.token_endpoint,
         &[
             ("grant_type", "refresh_token"),
@@ -493,9 +528,11 @@ pub fn force_refresh(home: &PathBuf, bot: &str, conn: &str) -> Result<Option<Str
             ("client_id", &t.client_id),
             ("resource", &t.resource),
         ],
+        secret.as_deref(),
     )?;
     next.client_id = t.client_id.clone();
     next.resource = t.resource.clone();
+    next.client_secret_env = t.client_secret_env.clone();
     if next.refresh_token.is_none() {
         next.refresh_token = t.refresh_token.clone();
     }
@@ -568,7 +605,8 @@ pub fn fresh_token(home: &PathBuf, bot: &str, conn: &str) -> Result<Option<Strin
     let Some(refresh) = &t.refresh_token else {
         return Ok(Some(t.access_token));
     };
-    let mut next = post_token(
+    let secret = resolve_secret(&t.client_secret_env);
+    let mut next = post_token_with_secret(
         &t.token_endpoint,
         &[
             ("grant_type", "refresh_token"),
@@ -576,9 +614,11 @@ pub fn fresh_token(home: &PathBuf, bot: &str, conn: &str) -> Result<Option<Strin
             ("client_id", &t.client_id),
             ("resource", &t.resource),
         ],
+        secret.as_deref(),
     )?;
     next.client_id = t.client_id.clone();
     next.resource = t.resource.clone();
+    next.client_secret_env = t.client_secret_env.clone();
     if next.refresh_token.is_none() {
         next.refresh_token = t.refresh_token.clone();
     }
@@ -591,6 +631,20 @@ pub fn fresh_token(home: &PathBuf, bot: &str, conn: &str) -> Result<Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn token_body_includes_secret_only_when_present() {
+        let form = [("grant_type", "refresh_token"), ("client_id", "abc")];
+        assert_eq!(
+            build_token_body(&form, None),
+            "grant_type=refresh_token&client_id=abc"
+        );
+        assert_eq!(
+            build_token_body(&form, Some("s3cr3t")),
+            "grant_type=refresh_token&client_id=abc&client_secret=s3cr3t"
+        );
+        assert!(!build_token_body(&form, Some("  ")).contains("client_secret"));
+    }
+
     #[test]
     fn scopes_come_from_resource_metadata() {
         let meta =

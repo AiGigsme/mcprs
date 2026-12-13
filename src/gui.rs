@@ -103,6 +103,7 @@ pub struct McprsApp {
     add_auth: String,
     add_token_env: String,
     add_client_id: String,
+    add_client_secret_env: String,
     add_env_names: String,
     editing_conn: String,
     conn_delete_confirm: String,
@@ -120,6 +121,7 @@ pub struct McprsApp {
     set_font_scale: f32,
     set_feed: bool,
     set_feed_port: String,
+    state_import_path: String,
 
     // tools
     tools_conn: String,
@@ -220,10 +222,25 @@ impl McprsApp {
             })
             .unwrap_or_default();
         apply_appearance(&_cc.egui_ctx, &settings.theme, settings.font_scale);
-        let initial_screen = if bots.is_empty() {
+        let initial_screen = match std::env::var("MCPRS_SCREEN").ok().as_deref() {
+            Some("ask") => Screen::Ask,
+            Some("tasks") => Screen::Tasks,
+            Some("connections") => Screen::Connections,
+            Some("tools") => Screen::Tools,
+            Some("songs") => Screen::Songs,
+            Some("routines") => Screen::Routines,
+            Some("runs") => Screen::Runs,
+            Some("calendar") => Screen::Calendar,
+            Some("setup") => Screen::Setup,
+            Some("always") => Screen::AlwaysOn,
+            Some("settings") => Screen::Settings,
+            Some("help") => Screen::Help,
+            _ => Screen::Overview,
+        };
+        let initial_screen = if matches!(initial_screen, Screen::Overview) && bots.is_empty() {
             Screen::Setup
         } else {
-            Screen::Overview
+            initial_screen
         };
         let mut app = Self {
             bots,
@@ -253,6 +270,7 @@ impl McprsApp {
             add_auth: "oauth".into(),
             add_token_env: String::new(),
             add_client_id: String::new(),
+            add_client_secret_env: String::new(),
             add_env_names: String::new(),
             editing_conn: String::new(),
             conn_delete_confirm: String::new(),
@@ -270,6 +288,7 @@ impl McprsApp {
             set_font_scale: if settings.font_scale <= 0.0 { 1.0 } else { settings.font_scale },
             set_feed: settings.calendar_feed,
             set_feed_port: settings.calendar_port.to_string(),
+            state_import_path: String::new(),
             tools_conn: String::new(),
             tools_list: vec![],
             tools_search: String::new(),
@@ -1608,9 +1627,10 @@ impl McprsApp {
                             let cname2 = conn.name.clone();
                             let url = conn.url.clone().unwrap_or_default();
                             let cid = conn.client_id.clone();
+                            let cenv = conn.client_secret_env.clone();
                             if ui.button("Sign in / re-sign-in").clicked() {
                                 self.spawn("Waiting for browser sign-in…", move || {
-                                    JobMsg::LoginDone(oauth::login_with_client(&home(), &bname2, &cname2, &url, if cid.is_empty() { None } else { Some(&cid) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
+                                    JobMsg::LoginDone(oauth::login_full(&home(), &bname2, &cname2, &url, if cid.is_empty() { None } else { Some(&cid) }, if cenv.is_empty() { None } else { Some(&cenv) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
                                 });
                             }
                         }
@@ -1638,6 +1658,7 @@ impl McprsApp {
                             };
                             self.add_token_env = conn.token_env.clone().unwrap_or_default();
                             self.add_client_id = conn.client_id.clone();
+                            self.add_client_secret_env = conn.client_secret_env.clone();
                             self.add_env_names = conn.env_names.join(", ");
                             self.editing_conn = conn.name.clone();
                             self.conn_delete_confirm.clear();
@@ -1710,6 +1731,7 @@ impl McprsApp {
                         ui.label("Token env var:"); ui.add(egui::TextEdit::singleline(&mut self.add_token_env)); ui.end_row();
                     }
                     ui.label("Client id (optional):"); ui.add(egui::TextEdit::singleline(&mut self.add_client_id)); ui.end_row();
+                    ui.label("Client secret env:"); ui.add(egui::TextEdit::singleline(&mut self.add_client_secret_env).hint_text("e.g. GOOGLE_CLIENT_SECRET")); ui.end_row();
                 }
                 if self.add_kind == "stdio" {
                     ui.label("Command:"); ui.add(egui::TextEdit::singleline(&mut self.add_command).desired_width(340.0).hint_text("npx -y some-mcp-server")); ui.end_row();
@@ -1797,6 +1819,7 @@ impl McprsApp {
                     },
                     auth: self.add_auth.clone(),
                     client_id: self.add_client_id.trim().to_string(),
+                    client_secret_env: self.add_client_secret_env.trim().to_string(),
                     ..Default::default()
                 }
             }
@@ -2294,6 +2317,8 @@ impl McprsApp {
                 }
             };
         let bname = self.selected_bot.clone();
+        self.pull_cancel.store(false, Ordering::SeqCst);
+        let cancel = self.pull_cancel.clone();
         self.spawn_streaming(
             "Creating song on Suno (can take a minute)…",
             move |progress| {
@@ -2310,6 +2335,12 @@ impl McprsApp {
                             "Suno accepted — waiting for it to finish…".into(),
                         ));
                         let mut out = format!("Suno started your song.\n{made}");
+                        if cancel.load(Ordering::SeqCst) {
+                            let _ = progress.send(JobMsg::SongCreate(format!(
+                                "{out}\n\nCancelled before waiting — Suno may still finish it; press Refresh library to check."
+                            )));
+                            return;
+                        }
                         if !ids.is_empty() {
                             if let Ok(done) = call(
                                 "audio-wait",
@@ -2318,6 +2349,11 @@ impl McprsApp {
                                 out.push_str(&format!("\n\nFinished:\n{done}"));
                             }
                             if publish {
+                                if cancel.load(Ordering::SeqCst) {
+                                    out.push_str("\n\nPublish cancelled — the song exists but was not published.");
+                                    let _ = progress.send(JobMsg::SongCreate(out));
+                                    return;
+                                }
                                 let _ = progress
                                     .send(JobMsg::Progress("Finished — publishing…".into()));
                                 for id in &ids {
@@ -3284,6 +3320,14 @@ impl McprsApp {
                             if ui.button("⬇ Pull model").clicked() {
                                 self.spawn_model_pull();
                             }
+                            if ui
+                                .button("✨ qwen3:8b + Pull")
+                                .on_hover_text("Recommended tool-capable local model")
+                                .clicked()
+                            {
+                                self.set_model = "qwen3:8b".into();
+                                self.spawn_model_pull();
+                            }
                         });
                         if !self.ollama_models.is_empty() {
                             ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
@@ -3407,9 +3451,10 @@ impl McprsApp {
                                     let cname = conn.name.clone();
                                     let url = conn.url.clone().unwrap_or_default();
                                     let cid = conn.client_id.clone();
+                                    let cenv = conn.client_secret_env.clone();
                                     if ui.button("Sign in / re-sign-in").clicked() {
                                         self.spawn("Waiting for browser sign-in…", move || {
-                                            JobMsg::LoginDone(oauth::login_with_client(&home(), &bname, &cname, &url, if cid.is_empty() { None } else { Some(&cid) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
+                                            JobMsg::LoginDone(oauth::login_full(&home(), &bname, &cname, &url, if cid.is_empty() { None } else { Some(&cid) }, if cenv.is_empty() { None } else { Some(&cenv) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
                                         });
                                     }
                                 });
@@ -3708,6 +3753,15 @@ impl McprsApp {
                         if self.set_kind == "ollama" && ui.button("⬇ Pull model").clicked() {
                             self.spawn_model_pull();
                         }
+                        if self.set_kind == "ollama"
+                            && ui
+                                .button("✨ Use qwen3:8b + Pull")
+                                .on_hover_text("Recommended tool-capable local model for Ask/routines")
+                                .clicked()
+                        {
+                            self.set_model = "qwen3:8b".into();
+                            self.spawn_model_pull();
+                        }
                     });
                     ui.end_row();
                 });
@@ -3796,6 +3850,30 @@ impl McprsApp {
                 if ui.button("📂 Open").clicked() {
                     if let Err(e) = open_with_os(&home()) {
                         self.error = e;
+                    }
+                }
+                if ui.button("⬇ Export state (.zip)").clicked() {
+                    let path = home().join("exports").join("mcprs-state.zip");
+                    match crate::export_state_zip(&path) {
+                        Ok(w) => self.status = format!("State exported → {} (OAuth tokens are never included).", w.display()),
+                        Err(e) => self.error = e,
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Import state zip:");
+                ui.add(egui::TextEdit::singleline(&mut self.state_import_path).hint_text("/path/to/mcprs-state.zip").desired_width(320.0));
+                if ui.button("⬆ Import").clicked() {
+                    let path = self.state_import_path.trim().to_string();
+                    match crate::import_state_zip(std::path::Path::new(&path)) {
+                        Ok(msg) => {
+                            self.status = format!("{msg} Restart the daemon to pick up imported routines.");
+                            self.reload_bots();
+                            self.sync_package_editors();
+                            self.reload_tasks();
+                            self.reload_routines();
+                        }
+                        Err(e) => self.error = e,
                     }
                 }
             });

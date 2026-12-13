@@ -222,7 +222,7 @@ pub const PRESETS: &[Preset] = &[
         env_names: &[],
         docs_url: "https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server",
         tier: PresetTier::OfficialAdvanced,
-        notes: "Google's OFFICIAL remote Calendar MCP — but it needs YOUR Google Cloud OAuth client (client ID + secret, 'Use this client for an AI-powered agent'); MCPrs login uses public-client PKCE today, so this preset is advanced/manual. For zero-auth calendar visibility use MCPrs' own .ics export (see docs/PRESETS_AND_CALENDAR.md). Community alternative: npx @cogell/gcal-mcp (own OAuth credentials file).",
+        notes: "Google's OFFICIAL remote Calendar MCP — but it needs YOUR Google Cloud OAuth client (client ID + secret, 'Use this client for an AI-powered agent'); MCPrs now supports confidential clients: set Client id + Client secret env var on the connection (Edit), export the secret, then Sign in. For zero-auth calendar visibility use MCPrs' own .ics export (see docs/PRESETS_AND_CALENDAR.md). Community alternative: npx @cogell/gcal-mcp (own OAuth credentials file).",
     },
 ];
 
@@ -250,6 +250,7 @@ pub fn to_conn(p: &Preset) -> Conn {
         enabled: true,
         env_names: p.env_names.iter().map(|s| s.to_string()).collect(),
         client_id: String::new(),
+        client_secret_env: String::new(),
         tool_cache: None,
     }
 }

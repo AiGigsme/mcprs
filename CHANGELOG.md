@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.0 — raise-the-floor sprint (Windows CI, e2e tests, confidential OAuth, state backup)
+- **Windows CI job** added alongside macOS + Linux (both previous jobs unaffected).
+- **Confidential OAuth clients supported** (`client_secret_env`): Google Calendar's official MCP is now actually usable — create a Desktop-type Google OAuth client, set Client id + Client secret env on the connection, Sign in. Preset notes updated.
+- **End-to-end CLI tests** (`tests/e2e.rs`): bot/cofi/routine/daemon-tick/task-export/state-roundtrip against the real binary in a temp home.
+- **Cooperative job cancellation** for song creation phases; buttons across jobs now truly stop between phases where possible.
+- Settings/wizard: ✨ qwen3:8b one-click pull recommendation.
+- **State export/import** (`mcprs state export|import`, Settings buttons): bots/routines/tasks/settings/runs as a zip — OAuth tokens never included, calendar token stripped, imports back up replaced files first.
+- `MCPRS_SCREEN=<screen>` env hook to open a specific panel (support/screenshots).
+
+
 ## 1.5.0 — Setup wizard + Calendar month view
 - **🧙 Setup wizard**: six guided steps (Bot → Model → Connection → Sign-in → First task → Finish), auto-opens on first run with no bots; live completion state, in-app model pull, preset gallery, per-connection Test, sign-in, draft-your-first-task, and always-on finish. Overview checklist links into it.
 - **📅 Calendar month view**: month grid of routine occurrences (engine-computed, RRULE-accurate) plus run history per day, click a day for its schedule/runs detail. Month navigation + Today.
