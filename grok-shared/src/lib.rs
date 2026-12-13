@@ -12,10 +12,15 @@ pub fn kb_dir() -> PathBuf {
             return PathBuf::from(d);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(&home).join("tools/knowledge");
-        if p.exists() {
-            return p;
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var) {
+            if home.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(&home).join("tools/knowledge");
+            if p.exists() {
+                return p;
+            }
         }
     }
     PathBuf::from("knowledge")

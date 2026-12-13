@@ -35,8 +35,28 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn rand_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn rand_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
+    #[cfg(windows)]
+    {
+        // BCryptGenRandom with BCRYPT_USE_SYSTEM_PREFERRED_RNG (0x2):
+        // the Windows CSPRNG, no extra crates. /dev/urandom doesn't
+        // exist there, so the time-based fallback must never be the
+        // primary path on Windows (PKCE verifiers/state live here).
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let ok =
+            unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 0x2) == 0 };
+        if ok {
+            return buf;
+        }
+    }
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = f.read_exact(&mut buf);
     } else {

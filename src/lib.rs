@@ -565,7 +565,12 @@ fn home() -> PathBuf {
             return PathBuf::from(d);
         }
     }
-    let h = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    // Windows has no HOME by default — USERPROFILE is the equivalent.
+    let h = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| ".".into());
     PathBuf::from(h).join(".grok-connect-bot")
 }
 fn load<T: for<'a> Deserialize<'a> + Default>(file: &str) -> T {
@@ -1297,19 +1302,7 @@ pub fn notify_user(title: &str, body: &str) {
 pub fn ensure_calendar_token() -> String {
     let mut s = load_settings();
     if s.calendar_token.is_empty() {
-        let mut buf = [0u8; 16];
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            let _ = f.read_exact(&mut buf);
-        } else {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            buf = secs.to_le_bytes().repeat(2)[..16]
-                .try_into()
-                .unwrap_or([0u8; 16]);
-        }
+        let buf = crate::oauth::rand_bytes(16);
         s.calendar_token = buf.iter().map(|b| format!("{b:02x}")).collect();
         let _ = save_settings(&s);
     }
