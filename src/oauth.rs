@@ -414,6 +414,10 @@ pub fn open_browser(url: &str) {
     let _ = r;
 }
 
+fn secret_env_string(env_name: Option<&str>) -> String {
+    env_name.map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
 /// Full login with an optional confidential-client secret supplied via
 /// env var *name* (e.g. Google OAuth clients: --client-id +
 /// --client-secret-env). The secret value is read at token-exchange
