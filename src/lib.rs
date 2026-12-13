@@ -1453,7 +1453,7 @@ fn daemon_loop(
                     println!(
                         "[daemon] {} skipped: {} (enable the bot/routine and approve its current definition to run unattended)",
                         r.name,
-                        if !bot.enabled { "bot is paused" } else if !r.enabled { "routine disabled" } else { "needs review" }
+                        if !bot.enabled { "bot is paused".to_string() } else if !r.enabled { "routine disabled".to_string() } else if r.approval_state != "approved" { format!("needs review (approval_state={})", r.approval_state) } else { format!("approval hash mismatch (stored {}..., computed {}...)", r.approval_hash.chars().take(8).collect::<String>(), crate::routine_hash(r).chars().take(8).collect::<String>()) }
                     );
                 }
                 continue;
