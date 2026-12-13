@@ -2968,6 +2968,34 @@ mod tests {
         dir
     }
     #[test]
+    fn kb_dir_falls_back_to_state_home_knowledge() {
+        let _guard = env_guard();
+        let saved: Vec<(&str, Option<String>)> =
+            ["GROK_KB_DIR", "GROK_CONNECT_HOME", "HOME", "USERPROFILE"]
+                .iter()
+                .map(|k| (*k, std::env::var(k).ok()))
+                .collect();
+        let base = std::env::temp_dir().join(format!("gcb-kb-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let state_home = base.join("state");
+        std::fs::create_dir_all(state_home.join("knowledge")).unwrap();
+        std::fs::write(state_home.join("knowledge/note.md"), "# Note\nseeded kb\n").unwrap();
+        std::env::set_var("GROK_KB_DIR", "");
+        std::env::set_var("HOME", &fake_home);
+        std::env::set_var("USERPROFILE", &fake_home);
+        std::env::set_var("GROK_CONNECT_HOME", &state_home);
+        assert_eq!(cofi::kb_dir(), state_home.join("knowledge"));
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn bot_connect_routine_flow() {
         let _guard = env_guard();
         let dir = std::env::temp_dir().join(format!("gcb-connect-flow-{}", std::process::id()));

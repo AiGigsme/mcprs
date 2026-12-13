@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.2 — Windows follow-up fixes (verified on a real Windows PC)
+- **Cargo dual-bin warning gone**: the legacy `grok-connect-bot` binary is now its own shim file (`src/bin/grok-connect-bot.rs`) with `autobins = false` — building no longer warns that `src/main.rs` backs multiple targets. Both binary names (`mcprs`, `grok-connect-bot`) still produced.
+- **KB resolution**: after `~/tools/knowledge`, falls back to `$GROK_CONNECT_HOME/knowledge` before the cwd-relative `knowledge` — fresh rigs (Windows temp/state homes) can seed a KB without env vars. The empty-KB message now names the fix (`GROK_KB_DIR` / seed the printed path).
+- **Windows verification runbook**: `docs/WINDOWS.md` + `scripts/verify-windows.ps1` (file-based, immune to the SSH stdin heredoc output-drop quirk; documents WinLibs PATH, curl.exe-over-SSH, GUI session-0 vs scheduled-task launch, and the empty-MainWindowTitle-on-locked-desktop verification criterion).
+- Verified on Windows 10 (x86_64, DESKTOP-RTLN2PH): suite incl. e2e, release build (no dual-target warning), `--check`, KB fallback via seeded state-home knowledge, calendar-feed smoke (200/404), GUI alive in Console session via scheduled task.
+
 ## 1.6.1 — Windows portability fixes (verified on a real Windows PC)
 - `home()` and KB lookup now fall back to `USERPROFILE` on Windows (no `HOME` env there — state previously landed in `./.grok-connect-bot` relative to cwd).
 - CSPRNG on Windows via `BCryptGenRandom` (PKCE verifiers/state and calendar tokens previously fell back to time-derived bytes without `/dev/urandom`).

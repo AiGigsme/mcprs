@@ -23,6 +23,16 @@ pub fn kb_dir() -> PathBuf {
             }
         }
     }
+    // State-home fallback: a fresh/Windows rig with no ~/tools can seed
+    // $GROK_CONNECT_HOME/knowledge instead of relying on the cwd.
+    if let Ok(gh) = std::env::var("GROK_CONNECT_HOME") {
+        if !gh.is_empty() {
+            let p = PathBuf::from(&gh).join("knowledge");
+            if p.exists() {
+                return p;
+            }
+        }
+    }
     PathBuf::from("knowledge")
 }
 
@@ -229,7 +239,11 @@ pub fn kb_list() -> String {
     let dir = kb_dir();
     let files = kb_files(&dir);
     if files.is_empty() {
-        return format!("knowledge base is empty or missing ({}).", dir.display());
+        return format!(
+            "knowledge base is empty or missing ({}). Set GROK_KB_DIR to your knowledge folder (e.g. ~/tools/knowledge), or seed {} with .md files.",
+            dir.display(),
+            dir.display()
+        );
     }
     let mut out = format!("Files in {}:\n", dir.display());
     for f in files {
