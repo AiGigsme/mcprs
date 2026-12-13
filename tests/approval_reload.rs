@@ -41,7 +41,11 @@ fn approval_survives_reload_exact_fixture() {
     assert_eq!(loaded.len(), 1);
     let r = &loaded[0];
     eprintln!("stored={} computed={}", r.approval_hash, routine_hash(r));
-    assert_eq!(r.approval_hash, routine_hash(r), "hash mismatch after reload");
+    assert_eq!(
+        r.approval_hash,
+        routine_hash(r),
+        "hash mismatch after reload"
+    );
     assert!(routine_approved(r));
     let bot = Bot {
         name: "demo".into(),
