@@ -285,7 +285,7 @@ impl McprsApp {
             setup_step: 0,
             set_notifications: settings.notifications,
             set_theme: if settings.theme.is_empty() { "dark".into() } else { settings.theme.clone() },
-            set_font_scale: if settings.font_scale <= 0.0 { 1.0 } else { settings.font_scale },
+            set_font_scale: if settings.font_scale <= 0.0 { 1.2 } else { settings.font_scale },
             set_feed: settings.calendar_feed,
             set_feed_port: settings.calendar_port.to_string(),
             state_import_path: String::new(),
@@ -4006,8 +4006,11 @@ fn render_md(ui: &mut egui::Ui, md: &str, accent: Color32) {
 }
 
 fn apply_appearance(ctx: &Context, theme: &str, font_scale: f32) {
-    let scale = if font_scale <= 0.0 { 1.0 } else { font_scale };
-    ctx.set_pixels_per_point(scale);
+    // font_scale is a zoom relative to the display's native scale (2.0 on
+    // Retina). set_pixels_per_point(1.0) here forced zoom 0.5 on Retina,
+    // rendering the whole UI at half size.
+    let zoom = if font_scale <= 0.0 { 1.2 } else { font_scale };
+    ctx.set_zoom_factor(zoom);
     let light = match theme {
         "light" => true,
         "system" => ctx.system_theme() == Some(egui::Theme::Light),

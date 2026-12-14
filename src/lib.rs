@@ -346,7 +346,7 @@ pub struct Settings {
 }
 
 fn default_font_scale() -> f32 {
-    1.0
+    1.2
 }
 fn default_calendar_port() -> u32 {
     8787
@@ -364,7 +364,7 @@ impl Default for Settings {
             default_bot: String::new(),
             notifications: true,
             theme: "dark".to_string(),
-            font_scale: 1.0,
+            font_scale: 1.2,
             calendar_feed: false,
             calendar_port: 8787,
             calendar_token: String::new(),
@@ -3237,5 +3237,14 @@ mod tests {
             2
         )
         .is_ok());
+    }
+    #[test]
+    fn default_font_scale_is_readable() {
+        // 1.2 = 20% above the OS-native size; gui applies it via
+        // set_zoom_factor so Retina (native 2.0) never drops to 0.5x.
+        assert_eq!(default_font_scale(), 1.2);
+        assert_eq!(Settings::default().font_scale, 1.2);
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.font_scale, 1.2);
     }
 }
