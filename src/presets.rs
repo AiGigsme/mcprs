@@ -226,6 +226,33 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
+/// The obvious basic first move for a preset connection: (card title,
+/// Ask prompt template; `{topic}`/`{focus}`/`{conn}` are filled from the
+/// bot package). The wizard offers this per verified sub-bot so users
+/// never have to guess what to do first with a fresh connection.
+pub fn first_move(id: &str) -> Option<(&'static str, &'static str)> {
+    FIRST_MOVES
+        .iter()
+        .find(|(pid, _, _)| *pid == id)
+        .map(|(_, t, p)| (*t, *p))
+}
+
+const FIRST_MOVES: &[(&str, &str, &str)] = &[
+    ("suno", "🎵 Create your first song", "Create a song about {topic}"),
+    ("replit", "🛠 Try Replit", "List my Replit apps and suggest one small improvement for the newest one"),
+    ("github", "🐙 Look at my GitHub", "List my recent GitHub repositories and open issues"),
+    ("notion", "📓 Search my Notion", "Search my Notion workspace for {topic} and summarize the top hits"),
+    ("figma", "🎨 Look at Figma", "List the Figma files and projects you can access"),
+    ("facebook", "📘 Check my Meta Ads", "Summarize my Meta Ads account performance this week"),
+    ("meta-social", "🖼 Draft a social post", "Draft a social post about {topic} for my pages, and show it to me before posting"),
+    ("tiktok", "🖼 Check my TikTok", "Show my TikTok account and recent content performance"),
+    ("linkedin", "💼 Make a LinkedIn post", "Draft a LinkedIn post about {topic} — today's focus: {focus}. Show it to me before posting."),
+    ("youtube", "🎬 Check my YouTube", "Show my YouTube channel's recent videos and stats"),
+    ("x", "🐦 Check my X", "Show my X profile and my recent posts"),
+    ("spotify", "🎧 Play something", "Find music for {topic} and play it"),
+    ("google-calendar", "📅 What's on", "What's on my calendar today and tomorrow?"),
+];
+
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
@@ -364,5 +391,17 @@ mod tests {
         let g = to_conn(find("github").unwrap());
         assert_eq!(g.auth, "oauth");
         assert_eq!(g.url.as_deref(), Some("https://api.githubcopilot.com/mcp/"));
+    }
+
+    #[test]
+    fn every_preset_has_a_first_move() {
+        for p in PRESETS {
+            let (title, prompt) =
+                first_move(p.id).unwrap_or_else(|| panic!("no first move for {}", p.id));
+            assert!(!title.is_empty() && !prompt.is_empty(), "{}", p.id);
+        }
+        assert!(first_move("suno").unwrap().0.contains("song"));
+        assert!(first_move("linkedin").unwrap().1.contains("{topic}"));
+        assert_eq!(first_move("no-such-preset"), None);
     }
 }

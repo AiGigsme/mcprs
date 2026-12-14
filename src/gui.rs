@@ -146,6 +146,7 @@ pub struct McprsApp {
     song_instrumental: bool,
     songs: Vec<crate::tools::SongItem>,
     song_output: String,
+    first_move_done: bool,
 
     // tasks
     tasks_vec: Vec<crate::tasks::Task>,
@@ -313,6 +314,7 @@ impl McprsApp {
             song_instrumental: false,
             songs: vec![],
             song_output: String::new(),
+            first_move_done: false,
             tasks_vec: vec![],
             selected_task: String::new(),
             task_title: String::new(),
@@ -541,6 +543,7 @@ impl McprsApp {
                 self.status = "Plan ready — review it, then Run plan.".into();
             }
             JobMsg::AskRun(text) => {
+                self.first_move_done = true;
                 self.ask_chat.push(("MCPrs".into(), text));
                 self.status = "Done.".into();
             }
@@ -565,6 +568,9 @@ impl McprsApp {
                 }
             }
             JobMsg::SongCreate(text) => {
+                if !text.starts_with("Suno did not start") {
+                    self.first_move_done = true;
+                }
                 self.song_output = text;
                 self.status = "Song job finished — see Songs output.".into();
             }
@@ -1538,6 +1544,7 @@ impl McprsApp {
             self.bot().map(|b| b.title()).unwrap_or_default()
         ));
         ui.label("The model plans tool calls from this bot's real tools. Nothing runs until you press Run plan.");
+        ui.label("Not sure what to ask? Type “What can you do?” — the bot lists the real tools of its sub-bots, then tell it in plain words (e.g. “create a love song about an older couple, salsa style”). Verified tools per connection live in 🔌 Connections / 🧰 Tools.");
         ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             for (who, text) in &self.ask_chat {
                 ui.label(
@@ -3513,7 +3520,7 @@ impl McprsApp {
                     || self.conn_tests.values().any(|v| v.starts_with("ok"))
             })
             .unwrap_or(false);
-        let task_done = self.tasks_vec.iter().any(|t| t.status == "done");
+        let task_done = self.first_move_done || self.tasks_vec.iter().any(|t| t.status == "done");
         // Sign-in is done when nothing needs it, or any OAuth sub-bot holds a token.
         let signin_done = self
             .bot()
@@ -3864,6 +3871,11 @@ impl McprsApp {
                                 });
                                 ui.label(conn_role_line(conn));
                                 ui.label(RichText::new(conn_status_line(conn)).strong());
+                                if conn.tool_cache.is_some() {
+                                    if let Some((title, _)) = crate::presets::first_move(&conn.name) {
+                                        ui.label(RichText::new(format!("First move (Step 5): {title}")).small());
+                                    }
+                                }
                                 if let Some(cache) = &conn.tool_cache {
                                     let names: Vec<String> = cache.tools.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())).take(8).collect();
                                     if !names.is_empty() {
@@ -3950,8 +3962,56 @@ impl McprsApp {
                     }
                 }
                 4 => {
-                    ui.label(RichText::new("Step 5 — Draft your first task (no account needed)").strong().size(16.0));
-                    ui.label("This is the zero-setup success path: the bot writes it, you copy/print/email it from the share menu in ✅ Tasks.");
+                    ui.label(RichText::new("Step 5 — Your bot's first move, per connected sub-bot").strong().size(16.0));
+                    ui.label("Your bot is connected and knows its tools — start with the most obvious move for each verified sub-bot. No guessing what's next: each card below is ready to go.");
+                    if let Some(bot) = self.bot().cloned() {
+                        let topic = engine::rotating_topic(&bot.topics, engine::now_local().format("%j").to_string().parse::<u32>().unwrap_or(0));
+                        let focus = if bot.daily_focus.is_empty() { bot.tagline.clone() } else { bot.daily_focus.clone() };
+                        if bot.connections.is_empty() {
+                            ui.label("No connections yet — Step 3 connects one.");
+                        }
+                        for conn in &bot.connections {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.label(RichText::new(format!("🧩 {} — sub-bot", conn.name)).strong());
+                                if conn.tool_cache.is_none() {
+                                    ui.label("○ Not verified yet — Step 3 Test (and Step 4 sign-in) unlocks its first move here.");
+                                    if ui.button("Go to Step 3").clicked() {
+                                        self.setup_step = 2;
+                                    }
+                                } else if conn.name == "suno" {
+                                    ui.label("🎵 Create your first song — say what it's about, pick a style, generate it:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.song_desc).desired_width(420.0).hint_text("e.g. a love song about an older couple"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.song_style).desired_width(300.0).hint_text("style: salsa, warm brass, romantic"));
+                                        ui.checkbox(&mut self.song_publish, "publish when done");
+                                    });
+                                    if ui.button(RichText::new("🎵 Create song").strong()).clicked() {
+                                        self.create_song(false);
+                                    }
+                                    if !self.song_output.is_empty() {
+                                        ui.label(RichText::new(self.song_output.clone()).monospace().small());
+                                        if ui.button("Open 🎵 Songs").clicked() {
+                                            self.screen = Screen::Songs;
+                                        }
+                                    }
+                                } else {
+                                    let (title, tmpl) = crate::presets::first_move(&conn.name).unwrap_or(("💬 Try it by asking", "What can you do with {conn}? List the {conn} tools you have, then do the most obvious useful first thing with them."));
+                                    let prompt = tmpl.replace("{topic}", &topic).replace("{focus}", &focus).replace("{conn}", &conn.name);
+                                    ui.label(RichText::new(title).strong());
+                                    ui.label(format!("Ask your bot: “{prompt}”"));
+                                    ui.label("The model plans the tool calls from this sub-bot's real tools — you just talk it through.");
+                                    if ui.button(RichText::new("💬 Ask my bot this").strong()).clicked() {
+                                        self.ask_input = prompt.clone();
+                                        self.screen = Screen::Ask;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Or draft a document task (no connection needed)").strong());
+                    ui.label("The zero-setup path: the bot writes it, you copy/print/email it from the share menu in ✅ Tasks.");
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.task_title).hint_text("e.g. Email Ana about the launch").desired_width(280.0));
                         egui::ComboBox::from_id_salt("wiz_task_kind")
@@ -3984,7 +4044,7 @@ impl McprsApp {
                         }
                     }
                     if task_done {
-                        ui.label(RichText::new("✓ A task has been drafted — see it in ✅ Tasks with the ⬆ share menu.").color(Color32::from_rgb(120, 220, 150)));
+                        ui.label(RichText::new("✓ First move/task done — see ✅ Tasks, 🎵 Songs or 💬 Ask.").color(Color32::from_rgb(120, 220, 150)));
                     }
                 }
                 _ => {
@@ -3993,7 +4053,7 @@ impl McprsApp {
                         ("Bot package", bot_done, "🏠 Bot package"),
                         ("Model ready", model_done, "⚙ Settings"),
                         ("Connection tested", conn_done, "🔌 Connections"),
-                        ("First task drafted", task_done, "✅ Tasks"),
+                        ("First task or move done", task_done, "✅ Tasks / 🎵 Songs / 💬 Ask"),
                     ];
                     for (label, done, panel) in rows {
                         ui.horizontal(|ui| {
