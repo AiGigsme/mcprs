@@ -93,6 +93,169 @@ pub fn parse_extraction(raw: &str) -> Option<DocExtraction> {
     })
 }
 
+/// Extract http(s) URLs from text, de-duplicated, in order of appearance.
+pub fn extract_urls(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("http") {
+        let seg = &rest[pos..];
+        let end = seg
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '}' | '|')
+            })
+            .unwrap_or(seg.len());
+        let url = seg[..end]
+            .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']'))
+            .to_string();
+        if url.starts_with("http://") || url.starts_with("https://") {
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        rest = &seg[end.max(1)..];
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
+fn mcp_url_score(url: &str) -> i32 {
+    let low = url.to_lowercase();
+    if low.contains("duckduckgo.com") {
+        return -10;
+    }
+    let mut s = 0;
+    if low.contains("mcp") {
+        s += 2;
+    }
+    if low.contains("/mcp") {
+        s += 3;
+    }
+    if low.ends_with("/mcp") || low.contains("/mcp?") || low.contains("/mcp/") {
+        s += 2;
+    }
+    s
+}
+
+/// Best MCP-endpoint-looking URL (must actually mention `mcp`), if any.
+pub fn pick_mcp_candidate(urls: &[String]) -> Option<String> {
+    let mut best: Option<(i32, String)> = None;
+    for u in urls {
+        let s = mcp_url_score(u);
+        if s > 0 && best.as_ref().map(|(bs, _)| s > *bs).unwrap_or(true) {
+            best = Some((s, u.clone()));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+pub struct SiteResearch {
+    pub report: String,
+    pub candidate_mcp: Option<String>,
+    pub candidate_docs: Option<String>,
+}
+
+/// Research whether a named site/app offers MCP — the wizard's "Check"
+/// step. Local notes (kb_search) + web search + the docs page (given, or
+/// the top search hit) + one model pass over that evidence. Everything is
+/// labelled UNVERIFIED: the candidate only becomes a connection after
+/// `analyze_site` probes it and the user confirms.
+pub fn research_site(site_name: &str, docs_url: &str) -> SiteResearch {
+    let name = site_name.trim();
+    let mut lines: Vec<String> = vec![format!("🔎 Checking whether {name} offers an MCP server…")];
+    let mut pool: Vec<String> = Vec::new();
+    let mut evidence = String::new();
+
+    let kb = cofi::kb_search(&format!("{name} MCP server"), 3);
+    if kb.starts_with("No ") {
+        lines.push("Local notes: nothing found.".into());
+    } else {
+        lines.push(format!(
+            "Local notes: found relevant passages:\n{}",
+            kb.chars().take(600).collect::<String>()
+        ));
+        evidence.push_str(&kb);
+    }
+
+    let mut first_hit: Option<String> = None;
+    match cofi::web_search(&format!("{name} MCP server model context protocol")) {
+        Ok(text) => {
+            lines.push(format!(
+                "Web search:\n{}",
+                text.chars().take(900).collect::<String>()
+            ));
+            let urls = extract_urls(&text);
+            first_hit = urls.first().cloned();
+            evidence.push_str(&text);
+            pool.extend(urls);
+        }
+        Err(e) => lines.push(format!(
+            "Web search failed ({e}) — continuing with what we have."
+        )),
+    }
+
+    let docs_to_read: Vec<String> = if !docs_url.trim().is_empty() {
+        vec![docs_url.trim().to_string()]
+    } else if let Some(u) = &first_hit {
+        vec![u.clone()]
+    } else {
+        Vec::new()
+    };
+    for du in docs_to_read.iter().take(2) {
+        match cofi::read_page(du) {
+            Ok(text) => {
+                lines.push(format!("Docs page read: {du}"));
+                for h in doc_hints(&text) {
+                    lines.push(format!("  - {h}"));
+                }
+                evidence.push_str(&text);
+                pool.extend(extract_urls(&text));
+            }
+            Err(e) => lines.push(format!("Docs page {du}: could not read ({e}).")),
+        }
+    }
+
+    // One model pass over the evidence — suggestions stay UNVERIFIED and
+    // still have to survive the probe in analyze_site.
+    let excerpt: String = evidence.chars().take(6000).collect();
+    if !excerpt.trim().is_empty() {
+        let prompt = format!(
+            "From the evidence below, list any MCP server endpoint URLs for \"{name}\" (https URLs that an MCP client would connect to). Reply JSON only: {{\"urls\": [\"...\"]}}. If none are stated, use an empty list — do not invent URLs.\nEvidence:\n{excerpt}"
+        );
+        if let Ok(raw) = crate::llm_ask(&prompt, "") {
+            let model_urls = extract_urls(&raw);
+            if !model_urls.is_empty() {
+                lines.push(format!(
+                    "Model suggestion (UNVERIFIED): {}",
+                    model_urls.join(", ")
+                ));
+                pool.extend(model_urls);
+            }
+        }
+    }
+
+    let candidate_mcp = pick_mcp_candidate(&pool);
+    let candidate_docs = if docs_url.trim().is_empty() {
+        first_hit.filter(|u| Some(u) != candidate_mcp.as_ref())
+    } else {
+        Some(docs_url.trim().to_string())
+    };
+    match &candidate_mcp {
+        Some(c) => lines.push(format!(
+            "✅ Candidate MCP url found (UNVERIFIED until probed): {c}\nNext: press 🔍 Analyze site — it probes that url and learns the login type. Nothing is saved yet."
+        )),
+        None => lines.push(format!(
+            "❌ I couldn't find an MCP server for {name}. It may not offer MCP (yet) — many sites don't.\nPlease provide the MCP url: paste it into the MCP url field below (you'll find it on the site's docs/developer page), then press 🔍 Analyze site. If the site has no MCP url, MCPrs cannot connect to it as a tool server — you can still use ✅ Tasks drafts and cofi web_search / read_page / kb_search through 💬 Ask."
+        )),
+    }
+    SiteResearch {
+        report: lines.join("\n"),
+        candidate_mcp,
+        candidate_docs,
+    }
+}
+
 pub struct SitePlan {
     pub auth: String,
     pub scopes: String,
@@ -323,5 +486,30 @@ mod tests {
         assert_eq!(dirty.auth, "token");
         assert!(!dirty.scopes.contains(';'));
         assert!(parse_extraction("no json").is_none());
+    }
+
+    #[test]
+    fn extract_and_pick_mcp_urls() {
+        let text = "docs at https://example.com/docs, endpoint https://api.example.com/mcp). \
+                    again https://api.example.com/mcp) and http://x.test/mcp?key=1 end";
+        let urls = extract_urls(text);
+        assert_eq!(
+            urls.len(),
+            3,
+            "deduped + trailing punctuation trimmed: {urls:?}"
+        );
+        assert!(urls.contains(&"https://api.example.com/mcp".to_string()));
+        // Endpoint-shaped URL beats a docs page that merely mentions mcp.
+        assert_eq!(
+            pick_mcp_candidate(&[
+                "https://example.com/mcp-server-docs".into(),
+                "https://api.example.com/mcp".into(),
+            ]),
+            Some("https://api.example.com/mcp".into())
+        );
+        assert_eq!(
+            pick_mcp_candidate(&["https://example.com/docs".into()]),
+            None
+        );
     }
 }

@@ -46,6 +46,7 @@ enum JobMsg {
     DaemonStatus(String),
     Models(Result<Vec<grok_shared::provider::LocalModel>, String>),
     SiteAnalyzed(String, Option<SiteDraft>),
+    SiteResearched(String, Option<String>, Option<String>),
     LoginDone(String),
     TaskDone(String),
     SongPlay(String),
@@ -107,6 +108,8 @@ pub struct McprsApp {
     add_env_names: String,
     editing_conn: String,
     conn_delete_confirm: String,
+    pending_preset: String,
+    last_screen: Screen,
     bot_delete_confirm: bool,
     models_checked: bool,
     models_requested: bool,
@@ -274,6 +277,8 @@ impl McprsApp {
             add_env_names: String::new(),
             editing_conn: String::new(),
             conn_delete_confirm: String::new(),
+            pending_preset: String::new(),
+            last_screen: Screen::Overview,
             bot_delete_confirm: false,
             models_checked: false,
             models_requested: false,
@@ -613,6 +618,19 @@ impl McprsApp {
                 self.site_report = report;
                 self.site_draft = draft;
             }
+            JobMsg::SiteResearched(report, candidate_mcp, candidate_docs) => {
+                self.site_report = report;
+                self.site_draft = None;
+                if let Some(u) = candidate_mcp {
+                    self.site_transport = "http".into();
+                    self.site_mcp = u;
+                }
+                if self.site_docs.trim().is_empty() {
+                    if let Some(d) = candidate_docs {
+                        self.site_docs = d;
+                    }
+                }
+            }
             JobMsg::LoginDone(text) => {
                 self.status = text;
             }
@@ -711,6 +729,19 @@ impl eframe::App for McprsApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Leaving Connections drops its half-finished edit/preset state, so
+        // a stale "Editing X…" status never follows the user to other screens.
+        if self.screen != self.last_screen {
+            if self.screen != Screen::Connections {
+                self.editing_conn.clear();
+                self.conn_delete_confirm.clear();
+                self.pending_preset.clear();
+                if self.status.starts_with("Editing ") {
+                    self.status.clear();
+                }
+            }
+            self.last_screen = self.screen;
+        }
         self.show_top(ui);
         self.show_sidebar(ui);
         egui::Panel::bottom("statusbar").show(ui, |ui| {
@@ -794,6 +825,14 @@ impl McprsApp {
                     self.conn_tests.clear();
                     self.daemon_text = crate::daemon_status(&self.selected_bot.clone());
                 }
+                if ui
+                    .small_button("🤖 New bot")
+                    .on_hover_text("Build a new standalone bot, step by step")
+                    .clicked()
+                {
+                    self.setup_step = 0;
+                    self.screen = Screen::Setup;
+                }
                 ui.separator();
                 ui.label(
                     RichText::new(format!("model: {}", self.effective_provider))
@@ -854,6 +893,7 @@ impl McprsApp {
                     ui.add_space(8.0);
                 }
                 let nav: &[(Screen, &str)] = &[
+                    (Screen::Setup, "🤖 Build a bot"),
                     (Screen::Overview, "🏠 Bot package / Today"),
                     (Screen::Ask, "💬 Ask the bot"),
                     (Screen::Tasks, "✅ Tasks"),
@@ -863,7 +903,6 @@ impl McprsApp {
                     (Screen::Routines, "🔁 Routines"),
                     (Screen::Runs, "▶ Runs"),
                     (Screen::Calendar, "📅 Calendar"),
-                    (Screen::Setup, "🧙 Setup wizard"),
                     (Screen::AddSite, "➕ Add a site"),
                     (Screen::AlwaysOn, "🗓 Always-on"),
                     (Screen::Settings, "⚙ Settings"),
@@ -918,6 +957,10 @@ impl McprsApp {
                         }
                     }
                 });
+                if ui.button(RichText::new("🤖 Build a bot step by step instead").strong()).clicked() {
+                    self.setup_step = 0;
+                    self.screen = Screen::Setup;
+                }
                 return;
             }
             let Some(bot) = self.bot().cloned() else {
@@ -955,8 +998,8 @@ impl McprsApp {
                         }
                     } else {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("🚀 First-run checklist — shortest path to a first success").strong());
-                            if ui.small_button("🧙 Open Setup wizard").clicked() {
+                            ui.label(RichText::new("🚀 Building a bot? It's step-by-step — this checklist is the same path.").strong());
+                            if ui.small_button("🤖 Build a bot").clicked() {
                                 self.screen = Screen::Setup;
                             }
                         });
@@ -1566,6 +1609,25 @@ impl McprsApp {
         ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Connections");
             let Some(bot) = self.bot().cloned() else { ui.label("No bot selected."); return; };
+            // Guardrail: presets land on the OPEN bot. One click used to add
+            // silently to whichever bot was selected (e.g. LinkedIn landing
+            // on the daily-song bot during casual browsing) — now a preset
+            // click only opens a confirmation naming the target bot.
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new(format!(
+                    "Presets added here go to the open bot: {} ({}). Its Ask/Tools pool gains that connection's tools; its routines only use what each step names.",
+                    bot.title(),
+                    bot.name
+                )).strong());
+                ui.horizontal(|ui| {
+                    ui.label("Building something standalone?");
+                    if ui.button("🤖 Build a new bot step by step").clicked() {
+                        self.pending_preset.clear();
+                        self.setup_step = 0;
+                        self.screen = Screen::Setup;
+                    }
+                });
+            });
             if bot.connections.is_empty() {
                 ui.label("No connections yet — click a Popular preset below (one click adds it), or fill the form at the bottom. The built-in cofi connection is a good first test: it needs no account.");
             }
@@ -1687,8 +1749,8 @@ impl McprsApp {
                 ui.add_space(4.0);
             }
             ui.separator();
-            ui.heading("Popular presets — click to add");
-            ui.label(RichText::new("Green = official one-click sign-in · Blue = official, advanced setup · Amber = community server. After adding, press Test (and Sign in where offered) on its card.").small().color(Color32::from_rgb(145, 155, 175)));
+            ui.heading("Popular presets — click to review, then confirm");
+            ui.label(RichText::new("Green = official one-click sign-in · Blue = official, advanced setup · Amber = community server. Clicking a preset does NOT add it yet — it shows what it needs and which bot it would join.").small().color(Color32::from_rgb(145, 155, 175)));
             ui.horizontal_wrapped(|ui| {
                 for preset in crate::presets::PRESETS {
                     let label = format!("{} {}", preset.icon, preset.name);
@@ -1696,17 +1758,69 @@ impl McprsApp {
                         .button(RichText::new(label).color(c32_of_hex(preset.tier.color_hex())))
                         .on_hover_text(format!("{} — {}", preset.tier.label(), preset.notes));
                     if resp.clicked() {
+                        // Review first: remember the choice, confirm below.
                         let pid = preset.id.to_string();
-                        match crate::presets::add_preset(&self.selected_bot.clone(), &pid) {
-                            Ok(msg) => {
-                                self.status = msg;
-                                self.reload_bots();
-                            }
-                            Err(e) => self.error = e,
+                        if self.pending_preset == pid {
+                            self.pending_preset.clear();
+                        } else {
+                            self.pending_preset = pid;
                         }
                     }
                 }
             });
+            if !self.pending_preset.is_empty() {
+                if let Some(preset) = crate::presets::find(&self.pending_preset.clone()) {
+                    let bot_title = bot.title();
+                    let bot_name = bot.name.clone();
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(RichText::new(format!(
+                            "Add {} {} to {} ({})?",
+                            preset.icon, preset.name, bot_title, bot_name
+                        )).strong().size(15.0));
+                        ui.label(format!("Tier: {}", preset.tier.label()));
+                        if preset.kind == "http" {
+                            ui.label(format!("Endpoint: {}", preset.url));
+                        } else {
+                            ui.label(format!("Runs: {}", preset.command.join(" ")));
+                        }
+                        if preset.auth == "oauth" {
+                            ui.label("Sign-in: browser sign-in after adding (Sign in button on its card).");
+                        } else if !preset.env_names.is_empty() {
+                            ui.label(format!(
+                                "Needs these env vars set where MCPrs runs: {}",
+                                preset.env_names.join(", ")
+                            ));
+                        } else {
+                            ui.label("Sign-in: none needed — press Test after adding.");
+                        }
+                        ui.label(RichText::new(preset.notes).small().color(Color32::from_rgb(145, 155, 175)));
+                        ui.label(format!(
+                            "This bot's Ask/Tools pool will include this connection's tools. Other bots are untouched."
+                        ));
+                        ui.horizontal(|ui| {
+                            let pid = preset.id.to_string();
+                            if ui.button(RichText::new(format!("Yes — add to {bot_title}")).strong()).clicked() {
+                                match crate::presets::add_preset(&bot_name.clone(), &pid) {
+                                    Ok(msg) => {
+                                        self.status = format!("{msg}\n{}", preset_gui_next(&pid));
+                                        self.pending_preset.clear();
+                                        self.reload_bots();
+                                    }
+                                    Err(e) => self.error = e,
+                                }
+                            }
+                            if ui.button("🤖 Build a new bot instead").clicked() {
+                                self.pending_preset.clear();
+                                self.setup_step = 0;
+                                self.screen = Screen::Setup;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.pending_preset.clear();
+                            }
+                        });
+                    });
+                }
+            }
             ui.add_space(4.0);
             ui.heading("Add a connection");
             egui::Grid::new("add_conn").num_columns(2).show(ui, |ui| {
@@ -3079,6 +3193,18 @@ impl McprsApp {
                 }
                 ui.label("Docs url (optional):"); ui.add(egui::TextEdit::singleline(&mut self.site_docs).desired_width(380.0)); ui.end_row();
             });
+            if ui.button("🔎 Check for an MCP server (search web + notes + docs)").clicked() {
+                let name = self.site_name.clone();
+                let docs = self.site_docs.clone();
+                if name.trim().is_empty() {
+                    self.error = "type the site/app name first, then press Check".into();
+                } else {
+                    self.spawn("Checking for an MCP server…", move || {
+                        let r = crate::sites::research_site(&name, &docs);
+                        JobMsg::SiteResearched(r.report, r.candidate_mcp, r.candidate_docs)
+                    });
+                }
+            }
             if ui.button("🔍 Analyze site").clicked() {
                 let mcp_url = self.site_mcp.clone();
                 let docs = self.site_docs.clone();
@@ -3204,16 +3330,16 @@ impl McprsApp {
         let task_done = self.tasks_vec.iter().any(|t| t.status == "done");
         let done_flags = [bot_done, model_done, conn_done, false, task_done, true];
         let step_titles = [
-            "Bot",
+            "Your new bot",
             "Model",
-            "Connection",
+            "Connect one thing",
             "Sign-in",
             "First task",
             "Finish",
         ];
         ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("🧙 Setup wizard");
-            ui.label("Five minutes to a working bot: package → model → connection → sign-in → first drafted task. You can leave and come back anytime — progress is computed live.");
+            ui.heading("🤖 Build a bot — step by step");
+            ui.label("This is the front door: create a standalone bot, connect ONE thing to it, sign in, test it, draft a first task. The new bot gets only what you add here — your other bots stay untouched. You can leave and come back anytime; progress is computed live.");
             ui.horizontal_wrapped(|ui| {
                 for (i, title) in step_titles.iter().enumerate() {
                     let mark = if done_flags[i] { "✓" } else { "○" };
@@ -3237,8 +3363,10 @@ impl McprsApp {
             ui.separator();
             match self.setup_step {
                 0 => {
-                    ui.label(RichText::new("Step 1 — Your bot package").strong().size(16.0));
-                    ui.label("A bot package = identity (name, icon, color) + connections + model + daily routines. The id is short and permanent; the display name can change anytime on 🏠 Overview.");
+                    ui.label(RichText::new("Step 1 — Create your new standalone bot").strong().size(16.0));
+                    ui.label("A bot package = identity (name, icon, color) + connections + model + daily routines. The id is short and permanent; the display name can change anytime on 🏠 Overview. Everything you add in the following steps lands on THIS new bot only.");
+                    egui::CollapsingHeader::new("Working on an existing bot instead? Pick it here")
+                        .show(ui, |ui| {
                     if !self.bots.is_empty() {
                         ui.label("Existing bots (click to pick):");
                         ui.horizontal_wrapped(|ui| {
@@ -3260,6 +3388,7 @@ impl McprsApp {
                             }
                         });
                     }
+                    });
                     ui.horizontal(|ui| {
                         ui.label("New bot id:");
                         ui.add(egui::TextEdit::singleline(&mut self.new_bot_name).hint_text("e.g. demo").desired_width(180.0));
@@ -3287,7 +3416,8 @@ impl McprsApp {
                                             self.reload_tasks();
                                             self.reload_routines();
                                             self.new_bot_name.clear();
-                                            self.status = format!("Bot {name} created.");
+                                            self.status = format!("Bot {name} created — Step 2 is the model (Next, or pick a step above).");
+                                            self.setup_step = 1;
                                         }
                                         Err(e) => self.error = e,
                                     }
@@ -3369,8 +3499,18 @@ impl McprsApp {
                     ui.label(RichText::new(format!("Effective now: {}", self.effective_provider)).small().color(Color32::from_rgb(145, 155, 175)));
                 }
                 2 => {
-                    ui.label(RichText::new("Step 3 — Connect something (one click)").strong().size(16.0));
+                    ui.label(RichText::new("Step 3 — Connect ONE thing to this bot").strong().size(16.0));
+                    if let Some(b) = self.bot().cloned() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.label(RichText::new(format!(
+                                "Building: {} ({}) — anything added on this step lands on THIS bot only. Other bots are untouched.",
+                                b.title(),
+                                b.name
+                            )).strong());
+                        });
+                    }
                     ui.label("Presets prefill endpoint, auth and env names. Green = official one-click sign-in; amber = community server. The built-in cofi connection needs no account at all.");
+                    ui.label(RichText::new("A) Use a popular preset — click it, then we walk you through its sign-in").strong());
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("🧰 cofi (built-in, no account)").clicked() {
                             if let Some(b) = self.bot().cloned() {
@@ -3403,7 +3543,7 @@ impl McprsApp {
                                 let pid = preset.id.to_string();
                                 match crate::presets::add_preset(&self.selected_bot.clone(), &pid) {
                                     Ok(msg) => {
-                                        self.status = msg;
+                                        self.status = format!("{msg}\n{}", preset_gui_next(&pid));
                                         self.reload_bots();
                                     }
                                     Err(e) => self.error = e,
@@ -3411,6 +3551,66 @@ impl McprsApp {
                             }
                         }
                     });
+                    ui.separator();
+                    ui.label(RichText::new("B) Connect your own site or app — we'll check whether it has MCP").strong().size(15.0));
+                    ui.label("Want to connect to ABC (a site, shop, game, your own tool…)? Type its name, add its docs/website URL if you have it, and press Check. MCPrs searches your local notes + the web + the docs page and asks the model what it finds. Anything found is UNVERIFIED until Analyze probes it. If nothing is found, we'll say so plainly and ask you for the MCP url instead.");
+                    egui::Grid::new("wiz_site_grid").num_columns(2).show(ui, |ui| {
+                        ui.label("Site/app name:");
+                        ui.add(egui::TextEdit::singleline(&mut self.site_name).desired_width(260.0).hint_text("e.g. ABC"));
+                        ui.end_row();
+                        ui.label("Transport:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.site_transport, "http".to_string(), "HTTP MCP url");
+                            ui.radio_value(&mut self.site_transport, "stdio".to_string(), "Local command");
+                        });
+                        ui.end_row();
+                        if self.site_transport == "http" {
+                            ui.label("MCP url:");
+                            ui.add(egui::TextEdit::singleline(&mut self.site_mcp).desired_width(340.0).hint_text("filled by Check, or paste one"));
+                            ui.end_row();
+                        } else {
+                            ui.label("Command:");
+                            ui.add(egui::TextEdit::singleline(&mut self.site_mcp).desired_width(340.0).hint_text("npx -y some-mcp-server"));
+                            ui.end_row();
+                        }
+                        ui.label("Docs/website url (optional):");
+                        ui.add(egui::TextEdit::singleline(&mut self.site_docs).desired_width(340.0));
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("🔎 Check for an MCP server").clicked() {
+                            let name = self.site_name.clone();
+                            let docs = self.site_docs.clone();
+                            if name.trim().is_empty() {
+                                self.error = "type the site/app name first, then press Check".into();
+                            } else {
+                                self.spawn("Checking for an MCP server…", move || {
+                                    let r = crate::sites::research_site(&name, &docs);
+                                    JobMsg::SiteResearched(r.report, r.candidate_mcp, r.candidate_docs)
+                                });
+                            }
+                        }
+                        if ui.button("🔍 Analyze site (probe it)").clicked() {
+                            if self.site_mcp.trim().is_empty() {
+                                self.error = "no MCP url yet — press Check above, or paste an MCP url / command".into();
+                            } else {
+                                let mcp_url = self.site_mcp.clone();
+                                let docs = self.site_docs.clone();
+                                self.spawn("Probing site + reading docs…", move || {
+                                    let plan = crate::analyze_site(&mcp_url, &docs);
+                                    JobMsg::SiteAnalyzed(plan.report.clone(), Some(SiteDraft { auth: plan.auth, scopes: plan.scopes, report: plan.report, kind: plan.kind, reachable: plan.reachable, guessed: plan.guessed }))
+                                });
+                            }
+                        }
+                    });
+                    if !self.site_report.is_empty() {
+                        ui.label(RichText::new(&self.site_report).monospace().small());
+                        if self.site_draft.is_some()
+                            && ui.button(RichText::new("💾 Save connection for this bot").strong()).clicked()
+                        {
+                            self.save_site_draft();
+                        }
+                    }
                     if let Some(bot) = self.bot().cloned() {
                         ui.separator();
                         ui.label("Connections on this bot — press Test to cache its tools (that completes this step):");
@@ -4002,6 +4202,21 @@ fn render_md(ui: &mut egui::Ui, md: &str, accent: Color32) {
             continue;
         }
         ui.horizontal_wrapped(|ui| add_inline(ui, t));
+    }
+}
+
+/// GUI-flavoured next step after adding a preset (the preset summary
+/// itself speaks in CLI commands, which GUI users should not need).
+fn preset_gui_next(preset_id: &str) -> String {
+    match crate::presets::find(preset_id) {
+        Some(p) if p.auth == "oauth" => {
+            "GUI next: press Sign in (browser) on this connection's card, then Test.".into()
+        }
+        Some(p) if !p.env_names.is_empty() => format!(
+            "GUI next: export {} in the environment MCPrs runs in, restart MCPrs, then press Test. Some community servers also sign in via one of their own tools — see the preset notes.",
+            p.env_names.join(", ")
+        ),
+        _ => "GUI next: press Test on this connection's card to cache its tools.".into(),
     }
 }
 
