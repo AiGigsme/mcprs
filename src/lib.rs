@@ -875,7 +875,8 @@ pub fn llm_ask(prompt: &str, model_override: &str) -> Result<String, String> {
 
 pub use crate::sites::{analyze_site, doc_hints, save_site, save_site_confirmed, SitePlan};
 pub use crate::song::{
-    build_create_args, clip_ids, flag_value, json_arg, read_value, song_command,
+    build_create_args, clip_ids, flag_value, json_arg, read_value, simple_mode_description,
+    song_command,
 };
 
 /// Days between a cache's `fetched_at` date prefix (YYYY-MM-DD…) and today.

@@ -19,6 +19,24 @@ pub fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// Suno simple mode takes `description` alone — a separate `style` param
+/// mixed with it is a 400 (see the audio-create schema). So the GUI folds
+/// the user's style/language words INTO the description text Suno's
+/// simple-mode writer receives: "a love song about an older couple" +
+/// "Colombian salsa, sung in Spanish" reaches Suno as one description
+/// that carries topic, style, and language together.
+pub fn simple_mode_description(description: &str, style: &str) -> String {
+    let d = description.trim();
+    let s = style.trim();
+    if s.is_empty() {
+        d.to_string()
+    } else if d.is_empty() {
+        format!("style: {s}")
+    } else {
+        format!("{d} — style: {s}")
+    }
+}
+
 pub fn build_create_args(
     description: &str,
     lyrics: &str,
@@ -192,5 +210,35 @@ pub fn song_command(args: &[String]) -> Result<String, String> {
             )
         }
         _ => Err("use: song <bot> create|publish|show|edit. See README for examples.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_mode_folds_style_into_description() {
+        assert_eq!(simple_mode_description("a love song", ""), "a love song");
+        assert_eq!(
+            simple_mode_description("  a love song  ", " salsa "),
+            "a love song — style: salsa"
+        );
+        assert_eq!(simple_mode_description("", "salsa"), "style: salsa");
+        // The folded text must survive build_create_args as description
+        // ONLY (no style key Suno would 400 on in simple mode).
+        let folded = simple_mode_description(
+            "a love song about an older couple",
+            "Colombian salsa, sung in Spanish",
+        );
+        let args = build_create_args(&folded, "", "", "", false, "k").unwrap();
+        assert_eq!(
+            args.get("description").and_then(|v| v.as_str()),
+            Some("a love song about an older couple — style: Colombian salsa, sung in Spanish")
+        );
+        assert!(
+            args.get("style").is_none(),
+            "simple mode must not send a style param"
+        );
     }
 }

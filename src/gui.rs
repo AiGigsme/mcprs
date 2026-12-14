@@ -568,11 +568,43 @@ impl McprsApp {
                 }
             }
             JobMsg::SongCreate(text) => {
-                if !text.starts_with("Suno did not start") {
+                let failed = text.starts_with("Suno did not start");
+                if !failed {
                     self.first_move_done = true;
                 }
+                let ids = crate::clip_ids(&text);
                 self.song_output = text;
-                self.status = "Song job finished — see Songs output.".into();
+                self.status = if failed {
+                    first_line(&self.song_output)
+                } else if ids.is_empty() {
+                    "✓ Song job finished — output in 🎵 Songs / Step 5 card.".into()
+                } else {
+                    format!("✓ Song created ({}) — see 🎵 Songs.", ids.join(", "))
+                };
+                if !failed {
+                    // Refresh the library now so the app visibly knows the
+                    // song exists (previously it only appeared after a
+                    // manual Refresh in Songs).
+                    let bname = self.selected_bot.clone();
+                    self.spawn("Loading songs…", move || {
+                        let res = match crate::find_bot(&bname) {
+                            Ok(b) => {
+                                let mut held: HashMap<String, crate::mcp::StdioConn> =
+                                    HashMap::new();
+                                crate::call_tool(
+                                    &b,
+                                    "suno",
+                                    "library-list",
+                                    &serde_json::json!({"limit": 30}),
+                                    held.get_mut("suno"),
+                                )
+                                .map(|text| crate::tools::parse_library(&text))
+                            }
+                            Err(e) => Err(e),
+                        };
+                        JobMsg::SongLibrary(res)
+                    });
+                }
             }
             JobMsg::SongLibrary(res) => match res {
                 Ok(list) => {
@@ -2450,8 +2482,10 @@ impl McprsApp {
                 self.song_title.clone(),
             )
         } else {
+            // Simple mode: fold style/language into the description (a
+            // separate style param mixed with description is a Suno 400).
             (
-                self.song_desc.clone(),
+                crate::simple_mode_description(&self.song_desc, &self.song_style),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -3979,18 +4013,23 @@ impl McprsApp {
                                         self.setup_step = 2;
                                     }
                                 } else if conn.name == "suno" {
-                                    ui.label("🎵 Create your first song — say what it's about, pick a style, generate it:");
+                                    ui.label("🎵 Create your first song — say what it's about (include language here too), add a style, generate it:");
                                     ui.add(egui::TextEdit::singleline(&mut self.song_desc).desired_width(420.0).hint_text("e.g. a love song about an older couple"));
                                     ui.horizontal(|ui| {
-                                        ui.add(egui::TextEdit::singleline(&mut self.song_style).desired_width(300.0).hint_text("style: salsa, warm brass, romantic"));
+                                        ui.add(egui::TextEdit::singleline(&mut self.song_style).desired_width(300.0).hint_text("style + language: Colombian salsa, sung in Spanish"));
                                         ui.checkbox(&mut self.song_publish, "publish when done");
                                     });
+                                    ui.label(RichText::new("Suno's simple mode has no separate style slot — your style/language words are woven into the description Suno receives, and Suno writes lyrics + style from that.").small());
                                     if ui.button(RichText::new("🎵 Create song").strong()).clicked() {
                                         self.create_song(false);
                                     }
                                     if !self.song_output.is_empty() {
-                                        ui.label(RichText::new(self.song_output.clone()).monospace().small());
-                                        if ui.button("Open 🎵 Songs").clicked() {
+                                        let ids = crate::clip_ids(&self.song_output);
+                                        ui.label(RichText::new(format!("✓ {}", first_line(&self.song_output))).strong());
+                                        if !ids.is_empty() {
+                                            ui.label(format!("Song id(s): {}", ids.join(", ")));
+                                        }
+                                        if ui.button("Open 🎵 Songs (library auto-refreshed)").clicked() {
                                             self.screen = Screen::Songs;
                                         }
                                     }
