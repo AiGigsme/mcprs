@@ -878,6 +878,28 @@ pub use crate::song::{
     build_create_args, clip_ids, flag_value, json_arg, read_value, song_command,
 };
 
+/// Days between a cache's `fetched_at` date prefix (YYYY-MM-DD…) and today.
+pub fn tool_cache_age_days(fetched_at: &str) -> Option<i64> {
+    let d = chrono::NaiveDate::parse_from_str(fetched_at.get(..10)?, "%Y-%m-%d").ok()?;
+    Some((chrono::Local::now().date_naive() - d).num_days())
+}
+
+/// A cached tool list older than ~6 months is stale: MCP servers change
+/// their tools, so the UI/doctor flag it instead of presenting it as current.
+pub fn tool_cache_is_stale(fetched_at: &str) -> bool {
+    matches!(tool_cache_age_days(fetched_at), Some(days) if days > 180)
+}
+
+pub fn tool_cache_age_note(fetched_at: &str) -> String {
+    match tool_cache_age_days(fetched_at) {
+        Some(days) if days > 180 => format!(
+            "⚠ tool list is {days} days old (fetched {fetched_at}) — over 6 months, refresh it (Test)"
+        ),
+        Some(days) => format!("tool list {days} day(s) old (fetched {fetched_at})"),
+        None => format!("tool list fetched {fetched_at}"),
+    }
+}
+
 /// Fetch a connection's tools live and persist them as its cache.
 /// Returns the tool count. Used by `connect cache` and the GUI Test button.
 pub fn refresh_tool_cache(bot_name: &str, conn_name: &str) -> Result<usize, String> {
@@ -2251,9 +2273,9 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             }
             if let Some(cache) = &conn.tool_cache {
                 out.push(format!(
-                    "  cache: {} tool(s) fetched {}",
+                    "  cache: {} tool(s) · {}",
                     cache.tools.len(),
-                    cache.fetched_at
+                    tool_cache_age_note(&cache.fetched_at)
                 ));
             }
             match list_tools(&bot, conn) {
@@ -3246,5 +3268,13 @@ mod tests {
         assert_eq!(Settings::default().font_scale, 1.2);
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.font_scale, 1.2);
+    }
+    #[test]
+    fn tool_cache_staleness_over_six_months() {
+        assert!(tool_cache_is_stale("2020-01-01T00:00:00-0500"));
+        assert!(tool_cache_age_note("2020-01-01T00:00:00-0500").contains("over 6 months"));
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(!tool_cache_is_stale(&today));
+        assert_eq!(tool_cache_age_days("not-a-date"), None);
     }
 }

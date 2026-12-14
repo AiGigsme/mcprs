@@ -46,7 +46,8 @@ enum JobMsg {
     DaemonStatus(String),
     Models(Result<Vec<grok_shared::provider::LocalModel>, String>),
     SiteAnalyzed(String, Option<SiteDraft>),
-    SiteResearched(String, Option<String>, Option<String>),
+    SiteResearched(String, Option<String>, Option<String>, String),
+    PresetVerified(String),
     LoginDone(String),
     TaskDone(String),
     SongPlay(String),
@@ -109,6 +110,7 @@ pub struct McprsApp {
     editing_conn: String,
     conn_delete_confirm: String,
     pending_preset: String,
+    preset_report: String,
     last_screen: Screen,
     bot_delete_confirm: bool,
     models_checked: bool,
@@ -278,6 +280,7 @@ impl McprsApp {
             editing_conn: String::new(),
             conn_delete_confirm: String::new(),
             pending_preset: String::new(),
+            preset_report: String::new(),
             last_screen: Screen::Overview,
             bot_delete_confirm: false,
             models_checked: false,
@@ -615,12 +618,19 @@ impl McprsApp {
                 }
             }
             JobMsg::SiteAnalyzed(report, draft) => {
+                self.status = first_line(&report);
                 self.site_report = report;
                 self.site_draft = draft;
             }
-            JobMsg::SiteResearched(report, candidate_mcp, candidate_docs) => {
+            JobMsg::SiteResearched(report, candidate_mcp, candidate_docs, verdict) => {
                 self.site_report = report;
                 self.site_draft = None;
+                self.status = verdict
+                    .chars()
+                    .take(180)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
                 if let Some(u) = candidate_mcp {
                     self.site_transport = "http".into();
                     self.site_mcp = u;
@@ -630,6 +640,10 @@ impl McprsApp {
                         self.site_docs = d;
                     }
                 }
+            }
+            JobMsg::PresetVerified(text) => {
+                self.status = first_line(&text);
+                self.preset_report = text;
             }
             JobMsg::LoginDone(text) => {
                 self.status = text;
@@ -749,7 +763,7 @@ impl eframe::App for McprsApp {
                 let job_label = self.job.as_ref().map(|j| j.label.clone());
                 if let Some(label) = job_label {
                     ui.spinner();
-                    ui.label(label);
+                    ui.label(RichText::new(label).size(14.0));
                     if ui.small_button("✕ Cancel view").clicked() {
                         self.generation += 1;
                         self.job = None;
@@ -759,9 +773,14 @@ impl eframe::App for McprsApp {
                     ui.separator();
                 }
                 if !self.error.is_empty() {
-                    ui.label(RichText::new(&self.error).color(Color32::from_rgb(232, 120, 120)));
+                    ui.label(
+                        RichText::new(format!("✕ {}", self.error))
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::from_rgb(232, 120, 120)),
+                    );
                 } else {
-                    ui.label(&self.status);
+                    ui.label(RichText::new(&self.status).size(15.0));
                 }
             });
         });
@@ -823,6 +842,7 @@ impl McprsApp {
                     self.reload_routines();
                     self.tools_list.clear();
                     self.conn_tests.clear();
+                    self.preset_report.clear();
                     self.daemon_text = crate::daemon_status(&self.selected_bot.clone());
                 }
                 if ui
@@ -1655,7 +1675,7 @@ impl McprsApp {
                         ui.label(RichText::new("⚠ Token comes from an env var — the always-on daemon runs under launchd with a minimal environment and won't see it, so unattended runs may fail login. Browser sign-in connections don't have this problem.").small().color(Color32::from_rgb(232, 180, 90)));
                     }
                     if let Some(cache) = &conn.tool_cache {
-                        ui.label(RichText::new(format!("cache: {} tool(s) · fetched {}", cache.tools.len(), cache.fetched_at)).small().color(Color32::from_rgb(145, 155, 175)));
+                        ui.label(RichText::new(format!("cache: {} tool(s) · {}", cache.tools.len(), crate::tool_cache_age_note(&cache.fetched_at))).small().color(if crate::tool_cache_is_stale(&cache.fetched_at) { Color32::from_rgb(232, 180, 90) } else { Color32::from_rgb(145, 155, 175) }));
                     }
                     if let Some(test) = self.conn_tests.get(&conn.name) {
                         ui.label(RichText::new(test).small().color(if test.starts_with("ok") { Color32::from_rgb(120, 220, 150) } else { Color32::from_rgb(232, 120, 120) }));
@@ -1794,17 +1814,17 @@ impl McprsApp {
                             ui.label("Sign-in: none needed — press Test after adding.");
                         }
                         ui.label(RichText::new(preset.notes).small().color(Color32::from_rgb(145, 155, 175)));
-                        ui.label(format!(
-                            "This bot's Ask/Tools pool will include this connection's tools. Other bots are untouched."
-                        ));
+                        ui.label("This bot's Ask/Tools pool will include this connection's tools. Other bots are untouched.");
                         ui.horizontal(|ui| {
                             let pid = preset.id.to_string();
                             if ui.button(RichText::new(format!("Yes — add to {bot_title}")).strong()).clicked() {
                                 match crate::presets::add_preset(&bot_name.clone(), &pid) {
-                                    Ok(msg) => {
-                                        self.status = format!("{msg}\n{}", preset_gui_next(&pid));
+                                    Ok(_msg) => {
+                                        self.load_preset_into_site_form(&pid);
                                         self.pending_preset.clear();
+                                        self.preset_report.clear();
                                         self.reload_bots();
+                                        self.spawn_preset_verify(bot_name.clone(), pid.clone());
                                     }
                                     Err(e) => self.error = e,
                                 }
@@ -1820,6 +1840,11 @@ impl McprsApp {
                         });
                     });
                 }
+            }
+            if !self.preset_report.is_empty() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    show_report_text(ui, &self.preset_report.clone());
+                });
             }
             ui.add_space(4.0);
             ui.heading("Add a connection");
@@ -3194,28 +3219,15 @@ impl McprsApp {
                 ui.label("Docs url (optional):"); ui.add(egui::TextEdit::singleline(&mut self.site_docs).desired_width(380.0)); ui.end_row();
             });
             if ui.button("🔎 Check for an MCP server (search web + notes + docs)").clicked() {
-                let name = self.site_name.clone();
-                let docs = self.site_docs.clone();
-                if name.trim().is_empty() {
-                    self.error = "type the site/app name first, then press Check".into();
-                } else {
-                    self.spawn("Checking for an MCP server…", move || {
-                        let r = crate::sites::research_site(&name, &docs);
-                        JobMsg::SiteResearched(r.report, r.candidate_mcp, r.candidate_docs)
-                    });
-                }
+                self.spawn_site_research();
             }
             if ui.button("🔍 Analyze site").clicked() {
-                let mcp_url = self.site_mcp.clone();
-                let docs = self.site_docs.clone();
-                self.spawn("Probing site + reading docs…", move || {
-                    let plan = crate::analyze_site(&mcp_url, &docs);
-                    JobMsg::SiteAnalyzed(plan.report.clone(), Some(SiteDraft { auth: plan.auth, scopes: plan.scopes, report: plan.report, kind: plan.kind, reachable: plan.reachable, guessed: plan.guessed }))
-                });
+                self.spawn_site_analyze();
             }
             if !self.site_report.is_empty() {
                 ui.separator();
-                ui.label(RichText::new(&self.site_report).monospace().small());
+                ui.label(RichText::new("Report — verdict first, evidence collapsed below:").strong());
+                show_report_text(ui, &self.site_report.clone());
                 if self.site_draft.is_some() {
                     let unreachable = self.site_draft.as_ref().map(|d| !d.reachable).unwrap_or(false);
                     let guessed = self.site_draft.as_ref().map(|d| d.guessed).unwrap_or(false);
@@ -3232,6 +3244,142 @@ impl McprsApp {
                 }
             }
         });
+    }
+
+    fn spawn_site_research(&mut self) {
+        let name = self.site_name.clone();
+        let docs = self.site_docs.clone();
+        if name.trim().is_empty() {
+            self.error = "type the site/app name first, then press Check".into();
+            return;
+        }
+        // Clear stale reports so a previous site's result can never be
+        // mistaken for this one's.
+        self.site_report.clear();
+        self.site_draft = None;
+        self.error.clear();
+        self.status = format!(
+            "🔎 Checking {} for an MCP server… the verdict appears at the top of the report below.",
+            name.trim()
+        );
+        self.spawn("Checking for an MCP server…", move || {
+            let r = crate::sites::research_site(&name, &docs);
+            JobMsg::SiteResearched(r.report, r.candidate_mcp, r.candidate_docs, r.verdict)
+        });
+    }
+
+    fn spawn_site_analyze(&mut self) {
+        if self.site_mcp.trim().is_empty() {
+            // No URL yet but we know the site name: checking IS the useful
+            // action ("no MCP url yet" as a dead-end error helped no one).
+            if !self.site_name.trim().is_empty() {
+                self.spawn_site_research();
+            } else {
+                self.error =
+                    "no MCP url yet — press Check above, or paste an MCP url / command".into();
+            }
+            return;
+        }
+        let mcp_url = self.site_mcp.clone();
+        let docs = self.site_docs.clone();
+        self.site_report.clear();
+        self.site_draft = None;
+        self.error.clear();
+        self.status = "Probing the MCP url and reading the docs… verdict appears at the top of the report below.".into();
+        self.spawn("Probing site + reading docs…", move || {
+            let plan = crate::analyze_site(&mcp_url, &docs);
+            JobMsg::SiteAnalyzed(
+                plan.report.clone(),
+                Some(SiteDraft {
+                    auth: plan.auth,
+                    scopes: plan.scopes,
+                    report: plan.report,
+                    kind: plan.kind,
+                    reachable: plan.reachable,
+                    guessed: plan.guessed,
+                }),
+            )
+        });
+    }
+
+    /// After a preset is added: connect for real and list its tools now, so
+    /// "click a preset" ends with a verified tool list (dated today) — or a
+    /// plain explanation of the one thing still needed (sign-in / env vars).
+    fn spawn_preset_verify(&mut self, bot_name: String, conn_name: String) {
+        self.preset_report =
+            format!("⏳ Verifying {conn_name} on {bot_name}: connecting and listing tools…");
+        self.status = format!("✓ {conn_name} added to {bot_name} — verifying its tool list…");
+        self.error.clear();
+        self.spawn("Verifying tools…", move || {
+            match crate::refresh_tool_cache(&bot_name, &conn_name) {
+                Ok(n) => {
+                    let (names, when) = crate::find_bot(&bot_name)
+                        .ok()
+                        .and_then(|b| {
+                            b.connections
+                                .iter()
+                                .find(|c| c.name == conn_name)
+                                .and_then(|c| c.tool_cache.clone())
+                        })
+                        .map(|c| {
+                            (
+                                c.tools
+                                    .iter()
+                                    .filter_map(|t| {
+                                        t.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())
+                                    })
+                                    .collect::<Vec<_>>(),
+                                c.fetched_at,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let shown = names.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+                    let more = if names.len() > 12 {
+                        format!(" …and {} more", names.len() - 12)
+                    } else {
+                        String::new()
+                    };
+                    JobMsg::PresetVerified(format!(
+                        "✅ Verified: {conn_name} on {bot_name} — MCP answered, {n} tools cached {when} (fresh today).\nTools: {shown}{more}\nThis bot is ready to use {conn_name} in Ask/Tools/routines."
+                    ))
+                }
+                Err(e) => {
+                    let guidance = crate::find_bot(&bot_name)
+                        .ok()
+                        .and_then(|b| b.connections.iter().find(|c| c.name == conn_name).cloned())
+                        .map(|c| {
+                            if c.auth == "oauth" {
+                                "It needs browser sign-in first: Step 4 (Sign-in) or Connections → Sign in, then press Test. The endpoint is already loaded — no re-adding needed.".to_string()
+                            } else if !c.env_names.is_empty() {
+                                format!("It needs these env vars set where MCPrs runs: {} — set them, restart MCPrs, then press Test.", c.env_names.join(", "))
+                            } else {
+                                "Press Test on its card to retry, and check the endpoint/command under Connections → Edit.".to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "Press Test on its card to retry.".to_string());
+                    JobMsg::PresetVerified(format!(
+                        "⚠ Added {conn_name} to {bot_name} — endpoint loaded, but the tool list could not be verified yet: {e}\n{guidance}"
+                    ))
+                }
+            }
+        });
+    }
+
+    /// Load a preset into the site form buffers (so the URL/command/docs
+    /// are visibly loaded, not blank) and clear stale site reports.
+    fn load_preset_into_site_form(&mut self, preset_id: &str) {
+        if let Some(p) = crate::presets::find(preset_id) {
+            self.site_name = p.id.to_string();
+            self.site_transport = p.kind.to_string();
+            self.site_mcp = if p.kind == "http" {
+                p.url.to_string()
+            } else {
+                p.command.join(" ")
+            };
+            self.site_docs = p.docs_url.to_string();
+        }
+        self.site_report.clear();
+        self.site_draft = None;
     }
 
     fn save_site_draft(&mut self) {
@@ -3526,7 +3674,10 @@ impl McprsApp {
                                         });
                                         let _ = save("bots.json", &list);
                                         self.reload_bots();
-                                        self.status = "cofi added — press its Test button below.".into();
+                                        self.spawn_preset_verify(
+                                            self.selected_bot.clone(),
+                                            "cofi".into(),
+                                        );
                                     } else {
                                         self.status = "cofi is already connected.".into();
                                     }
@@ -3542,15 +3693,28 @@ impl McprsApp {
                             {
                                 let pid = preset.id.to_string();
                                 match crate::presets::add_preset(&self.selected_bot.clone(), &pid) {
-                                    Ok(msg) => {
-                                        self.status = format!("{msg}\n{}", preset_gui_next(&pid));
+                                    Ok(_msg) => {
+                                        // Loaded (endpoint/command/docs fill
+                                        // the form below) + verified now —
+                                        // no guessing, tools list dated today.
+                                        self.load_preset_into_site_form(&pid);
+                                        self.preset_report.clear();
                                         self.reload_bots();
+                                        self.spawn_preset_verify(
+                                            self.selected_bot.clone(),
+                                            pid.clone(),
+                                        );
                                     }
                                     Err(e) => self.error = e,
                                 }
                             }
                         }
                     });
+                    if !self.preset_report.is_empty() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            show_report_text(ui, &self.preset_report.clone());
+                        });
+                    }
                     ui.separator();
                     ui.label(RichText::new("B) Connect your own site or app — we'll check whether it has MCP").strong().size(15.0));
                     ui.label("Want to connect to ABC (a site, shop, game, your own tool…)? Type its name, add its docs/website URL if you have it, and press Check. MCPrs searches your local notes + the web + the docs page and asks the model what it finds. Anything found is UNVERIFIED until Analyze probes it. If nothing is found, we'll say so plainly and ask you for the MCP url instead.");
@@ -3579,32 +3743,15 @@ impl McprsApp {
                     });
                     ui.horizontal(|ui| {
                         if ui.button("🔎 Check for an MCP server").clicked() {
-                            let name = self.site_name.clone();
-                            let docs = self.site_docs.clone();
-                            if name.trim().is_empty() {
-                                self.error = "type the site/app name first, then press Check".into();
-                            } else {
-                                self.spawn("Checking for an MCP server…", move || {
-                                    let r = crate::sites::research_site(&name, &docs);
-                                    JobMsg::SiteResearched(r.report, r.candidate_mcp, r.candidate_docs)
-                                });
-                            }
+                            self.spawn_site_research();
                         }
                         if ui.button("🔍 Analyze site (probe it)").clicked() {
-                            if self.site_mcp.trim().is_empty() {
-                                self.error = "no MCP url yet — press Check above, or paste an MCP url / command".into();
-                            } else {
-                                let mcp_url = self.site_mcp.clone();
-                                let docs = self.site_docs.clone();
-                                self.spawn("Probing site + reading docs…", move || {
-                                    let plan = crate::analyze_site(&mcp_url, &docs);
-                                    JobMsg::SiteAnalyzed(plan.report.clone(), Some(SiteDraft { auth: plan.auth, scopes: plan.scopes, report: plan.report, kind: plan.kind, reachable: plan.reachable, guessed: plan.guessed }))
-                                });
-                            }
+                            self.spawn_site_analyze();
                         }
                     });
                     if !self.site_report.is_empty() {
-                        ui.label(RichText::new(&self.site_report).monospace().small());
+                        ui.label(RichText::new("Report — verdict first, evidence collapsed below:").strong());
+                        show_report_text(ui, &self.site_report.clone());
                         if self.site_draft.is_some()
                             && ui.button(RichText::new("💾 Save connection for this bot").strong()).clicked()
                         {
@@ -3619,7 +3766,7 @@ impl McprsApp {
                                 ui.label(RichText::new(&conn.name).strong());
                                 ui.label(format!("{} · {}", conn.kind, if conn.auth.is_empty() { "no login" } else { &conn.auth }));
                                 if let Some(cache) = &conn.tool_cache {
-                                    ui.label(RichText::new(format!("✓ {} tools cached", cache.tools.len())).small().color(Color32::from_rgb(120, 220, 150)));
+                                    ui.label(RichText::new(format!("✓ {} tools cached · {}", cache.tools.len(), crate::tool_cache_age_note(&cache.fetched_at))).small().color(if crate::tool_cache_is_stale(&cache.fetched_at) { Color32::from_rgb(232, 180, 90) } else { Color32::from_rgb(120, 220, 150) }));
                                 }
                                 let bname = bot.name.clone();
                                 let cname = conn.name.clone();
@@ -4205,18 +4352,30 @@ fn render_md(ui: &mut egui::Ui, md: &str, accent: Color32) {
     }
 }
 
-/// GUI-flavoured next step after adding a preset (the preset summary
-/// itself speaks in CLI commands, which GUI users should not need).
-fn preset_gui_next(preset_id: &str) -> String {
-    match crate::presets::find(preset_id) {
-        Some(p) if p.auth == "oauth" => {
-            "GUI next: press Sign in (browser) on this connection's card, then Test.".into()
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Render a site/preset report verdict-first at normal size; the evidence
+/// section (if present) collapses into small monospace details. Burying
+/// the verdict at the end of a small monospace dump was the top user
+/// complaint in photo testing.
+fn show_report_text(ui: &mut egui::Ui, report: &str) {
+    let (head, evidence) = match report.split_once("\nEvidence (details):") {
+        Some((h, e)) => (h, Some(e)),
+        None => (report, None),
+    };
+    for (i, line) in head.lines().enumerate() {
+        if i == 0 {
+            ui.label(RichText::new(line).strong());
+        } else {
+            ui.label(line);
         }
-        Some(p) if !p.env_names.is_empty() => format!(
-            "GUI next: export {} in the environment MCPrs runs in, restart MCPrs, then press Test. Some community servers also sign in via one of their own tools — see the preset notes.",
-            p.env_names.join(", ")
-        ),
-        _ => "GUI next: press Test on this connection's card to cache its tools.".into(),
+    }
+    if let Some(ev) = evidence {
+        egui::CollapsingHeader::new("Evidence the Check looked at (details)").show(ui, |ui| {
+            ui.label(RichText::new(ev.trim()).monospace().small());
+        });
     }
 }
 

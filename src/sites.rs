@@ -105,12 +105,10 @@ pub fn extract_urls(text: &str) -> Vec<String> {
             })
             .unwrap_or(seg.len());
         let url = seg[..end]
-            .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']'))
+            .trim_end_matches(['.', ',', ';', ':', ')', ']'])
             .to_string();
-        if url.starts_with("http://") || url.starts_with("https://") {
-            if !out.contains(&url) {
-                out.push(url);
-            }
+        if (url.starts_with("http://") || url.starts_with("https://")) && !out.contains(&url) {
+            out.push(url);
         }
         rest = &seg[end.max(1)..];
         if out.len() >= 24 {
@@ -150,8 +148,24 @@ pub fn pick_mcp_candidate(urls: &[String]) -> Option<String> {
     best.map(|(_, u)| u)
 }
 
+fn name_tokens(name: &str) -> Vec<String> {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .filter(|w| !matches!(*w, "mcp" | "server" | "the" | "www" | "com"))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn mentions_name(text: &str, tokens: &[String]) -> bool {
+    let low = text.to_lowercase();
+    tokens.iter().any(|t| low.contains(t))
+}
+
 pub struct SiteResearch {
     pub report: String,
+    /// Short verdict (first lines of the report) for the status bar.
+    pub verdict: String,
     pub candidate_mcp: Option<String>,
     pub candidate_docs: Option<String>,
 }
@@ -163,34 +177,68 @@ pub struct SiteResearch {
 /// `analyze_site` probes it and the user confirms.
 pub fn research_site(site_name: &str, docs_url: &str) -> SiteResearch {
     let name = site_name.trim();
-    let mut lines: Vec<String> = vec![format!("🔎 Checking whether {name} offers an MCP server…")];
+    // Verdict lines go FIRST in the report (rendered large by the GUI);
+    // everything else is evidence, rendered collapsed.
+    let mut lines: Vec<String> = Vec::new();
+    let mut evidence_lines: Vec<String> = Vec::new();
     let mut pool: Vec<String> = Vec::new();
     let mut evidence = String::new();
+    let tokens = name_tokens(name);
 
-    let kb = cofi::kb_search(&format!("{name} MCP server"), 3);
-    if kb.starts_with("No ") {
-        lines.push("Local notes: nothing found.".into());
+    // Search notes by the site's own name, then keep only passages that
+    // actually mention it — a "name MCP server" query matches every MCP
+    // passage in an MCP-heavy knowledge base and buries the verdict.
+    let kb = cofi::kb_search(name, 5);
+    let hits: Vec<&str> = kb
+        .split("\n\n")
+        .filter(|p| mentions_name(p, &tokens))
+        .collect();
+    if hits.is_empty() {
+        evidence_lines.push(format!("Local notes: no passage mentions '{name}'."));
     } else {
-        lines.push(format!(
-            "Local notes: found relevant passages:\n{}",
-            kb.chars().take(600).collect::<String>()
+        let joined = hits.iter().take(2).cloned().collect::<Vec<_>>().join("\n");
+        evidence_lines.push(format!(
+            "Local notes mentioning {name}:\n{}",
+            joined.chars().take(600).collect::<String>()
         ));
-        evidence.push_str(&kb);
+        evidence.push_str(&joined);
     }
 
     let mut first_hit: Option<String> = None;
     match cofi::web_search(&format!("{name} MCP server model context protocol")) {
         Ok(text) => {
-            lines.push(format!(
-                "Web search:\n{}",
-                text.chars().take(900).collect::<String>()
-            ));
-            let urls = extract_urls(&text);
-            first_hit = urls.first().cloned();
-            evidence.push_str(&text);
-            pool.extend(urls);
+            // DuckDuckGo sometimes serves a bot-challenge page instead of
+            // results; that page text is not evidence and must never be
+            // shown as if it were search results.
+            let blocked = text.contains("bots use DuckDuckGo")
+                || text.contains("complete the following challenge");
+            if blocked {
+                evidence_lines.push(
+                    "Web search: the search engine blocked the automated query (bot challenge) — counted as no results."
+                        .into(),
+                );
+            } else if text.starts_with("No parsed results") {
+                evidence_lines.push("Web search: no results.".into());
+                pool.extend(
+                    extract_urls(&text)
+                        .into_iter()
+                        .filter(|u| !u.contains("duckduckgo.com")),
+                );
+            } else {
+                evidence_lines.push(format!(
+                    "Web search:\n{}",
+                    text.chars().take(900).collect::<String>()
+                ));
+                let urls: Vec<String> = extract_urls(&text)
+                    .into_iter()
+                    .filter(|u| !u.contains("duckduckgo.com"))
+                    .collect();
+                first_hit = urls.first().cloned();
+                evidence.push_str(&text);
+                pool.extend(urls);
+            }
         }
-        Err(e) => lines.push(format!(
+        Err(e) => evidence_lines.push(format!(
             "Web search failed ({e}) — continuing with what we have."
         )),
     }
@@ -205,28 +253,32 @@ pub fn research_site(site_name: &str, docs_url: &str) -> SiteResearch {
     for du in docs_to_read.iter().take(2) {
         match cofi::read_page(du) {
             Ok(text) => {
-                lines.push(format!("Docs page read: {du}"));
+                evidence_lines.push(format!("Docs page read: {du}"));
                 for h in doc_hints(&text) {
-                    lines.push(format!("  - {h}"));
+                    evidence_lines.push(format!("  - {h}"));
                 }
                 evidence.push_str(&text);
-                pool.extend(extract_urls(&text));
+                pool.extend(
+                    extract_urls(&text)
+                        .into_iter()
+                        .filter(|u| !u.contains("duckduckgo.com")),
+                );
             }
-            Err(e) => lines.push(format!("Docs page {du}: could not read ({e}).")),
+            Err(e) => evidence_lines.push(format!("Docs page {du}: could not read ({e}).")),
         }
     }
 
     // One model pass over the evidence — suggestions stay UNVERIFIED and
     // still have to survive the probe in analyze_site.
     let excerpt: String = evidence.chars().take(6000).collect();
-    if !excerpt.trim().is_empty() {
+    if excerpt.contains("http") {
         let prompt = format!(
             "From the evidence below, list any MCP server endpoint URLs for \"{name}\" (https URLs that an MCP client would connect to). Reply JSON only: {{\"urls\": [\"...\"]}}. If none are stated, use an empty list — do not invent URLs.\nEvidence:\n{excerpt}"
         );
         if let Ok(raw) = crate::llm_ask(&prompt, "") {
             let model_urls = extract_urls(&raw);
             if !model_urls.is_empty() {
-                lines.push(format!(
+                evidence_lines.push(format!(
                     "Model suggestion (UNVERIFIED): {}",
                     model_urls.join(", ")
                 ));
@@ -243,14 +295,25 @@ pub fn research_site(site_name: &str, docs_url: &str) -> SiteResearch {
     };
     match &candidate_mcp {
         Some(c) => lines.push(format!(
-            "✅ Candidate MCP url found (UNVERIFIED until probed): {c}\nNext: press 🔍 Analyze site — it probes that url and learns the login type. Nothing is saved yet."
+            "✅ {name} may have MCP — candidate url found (UNVERIFIED until probed): {c}\nNext: press 🔍 Analyze site — it probes that url and learns the login type. Nothing is saved yet."
         )),
         None => lines.push(format!(
             "❌ I couldn't find an MCP server for {name}. It may not offer MCP (yet) — many sites don't.\nPlease provide the MCP url: paste it into the MCP url field below (you'll find it on the site's docs/developer page), then press 🔍 Analyze site. If the site has no MCP url, MCPrs cannot connect to it as a tool server — you can still use ✅ Tasks drafts and cofi web_search / read_page / kb_search through 💬 Ask."
         )),
     }
+    lines.insert(
+        0,
+        format!("Checked {name} for an MCP server (local notes + web + docs + model)."),
+    );
+    let verdict = lines.join(" ");
+    let report = format!(
+        "{}\nEvidence (details):\n{}",
+        lines.join("\n"),
+        evidence_lines.join("\n")
+    );
     SiteResearch {
-        report: lines.join("\n"),
+        report,
+        verdict,
         candidate_mcp,
         candidate_docs,
     }
@@ -287,6 +350,11 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
             }
         }
         lines.push("Login type chosen: none (stdio)".to_string());
+        lines.insert(
+            0,
+            "Verdict: local command server — no web login. Press Test to list its tools."
+                .to_string(),
+        );
         return SitePlan {
             auth: "none".into(),
             scopes: String::new(),
@@ -378,6 +446,23 @@ pub fn analyze_site(mcp_url: &str, docs_url: &str) -> SitePlan {
         }
     }
     lines.push(format!("Login type chosen: {auth}"));
+    lines.insert(
+        0,
+        format!(
+            "Verdict: {} — login: {} ({}).",
+            if reachable {
+                "the MCP endpoint answered the probe"
+            } else {
+                "the MCP endpoint did NOT answer"
+            },
+            auth,
+            if guessed {
+                "guessed — confirm before relying on it"
+            } else {
+                "learned from the probe/docs"
+            }
+        ),
+    );
     SitePlan {
         auth,
         scopes,
@@ -511,5 +596,15 @@ mod tests {
             pick_mcp_candidate(&["https://example.com/docs".into()]),
             None
         );
+    }
+
+    #[test]
+    fn name_mention_filter_and_analyze_verdict_first() {
+        let t = name_tokens("aigigs.me");
+        assert_eq!(t, vec!["aigigs".to_string()]);
+        assert!(mentions_name("Visit Aigigs today", &t));
+        assert!(!mentions_name("cofi mcp server notes everywhere", &t));
+        let p = analyze_site("npx -y some-server", "");
+        assert!(p.report.starts_with("Verdict:"), "{}", p.report);
     }
 }
