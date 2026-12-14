@@ -703,6 +703,115 @@ impl McprsApp {
         }
     }
 
+    fn toggle_selected_bot_enabled(&mut self) {
+        let mut list = bots();
+        if let Some(b) = list.iter_mut().find(|b| b.name == self.selected_bot) {
+            b.enabled = !b.enabled;
+            let resumed = b.enabled;
+            let _ = save("bots.json", &list);
+            self.reload_bots();
+            self.status = if resumed {
+                "Bot resumed.".into()
+            } else {
+                "Bot paused — daemon will skip its routines.".into()
+            };
+        }
+    }
+
+    /// Delete the selected bot + its routines. Caller arms the two-click
+    /// confirm (`bot_delete_confirm`) first.
+    fn delete_selected_bot(&mut self) {
+        let name = self.selected_bot.clone();
+        let mut list = bots();
+        list.retain(|b| b.name != name);
+        let _ = save("bots.json", &list);
+        let mut all_routines: Vec<Routine> = load("routines.json");
+        all_routines.retain(|r| r.bot != name);
+        let _ = save("routines.json", &all_routines);
+        self.selected_bot = list.first().map(|b| b.name.clone()).unwrap_or_default();
+        self.bot_delete_confirm = false;
+        self.selected_routine.clear();
+        self.selected_task.clear();
+        self.reload_bots();
+        self.sync_package_editors();
+        self.reload_tasks();
+        self.reload_routines();
+        self.status = format!("Bot {name} deleted (with its routines).");
+    }
+
+    /// Run every currently-due, enabled, approved routine of the selected
+    /// bot now (same engine path as Routines → ▶ Run now, sequenced).
+    fn spawn_run_due_routines(&mut self) {
+        let last_map: HashMap<String, u64> = load("daemon_state.json");
+        let now = engine::now_local();
+        let due: Vec<Routine> = self
+            .routines
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && crate::routine_approved(r)
+                    && engine::is_due(
+                        r,
+                        last_map.get(&r.name).and_then(|e| {
+                            chrono::TimeZone::timestamp_opt(&chrono::Local, *e as i64, 0).single()
+                        }),
+                        now,
+                    )
+            })
+            .cloned()
+            .collect();
+        if due.is_empty() {
+            self.status = "No approved routines are due right now.".into();
+            return;
+        }
+        let bname = self.selected_bot.clone();
+        let n = due.len();
+        self.spawn("Running due routines…", move || {
+            let text = match crate::find_bot(&bname) {
+                Ok(bot) => {
+                    let mut held: HashMap<String, crate::mcp::StdioConn> = HashMap::new();
+                    let mut pool: HashMap<String, crate::mcp::HttpConn> = HashMap::new();
+                    let mut runtime = engine::Runtime::new(&mut held, &mut pool);
+                    let mut llm = |p: &str, m: &str| crate::llm_ask(p, m);
+                    let mut out = Vec::new();
+                    for rr in &due {
+                        let rec = engine::execute(
+                            &bot,
+                            rr,
+                            &mut runtime,
+                            engine::RunMode::Live,
+                            1,
+                            &mut llm,
+                        );
+                        let _ = engine::append_run(&home(), &rec);
+                        out.push(format!(
+                            "▶ {} [{}]\n{}",
+                            rr.name,
+                            rec.status,
+                            rec.steps
+                                .iter()
+                                .map(|s| format!(
+                                    "{} {} -> {}",
+                                    s.id,
+                                    s.label,
+                                    if s.ok {
+                                        s.output.clone()
+                                    } else {
+                                        s.error.clone()
+                                    }
+                                ))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ));
+                    }
+                    out.join("\n\n")
+                }
+                Err(e) => e,
+            };
+            JobMsg::RoutineRun(format!("{n} due routine(s)"), text)
+        });
+    }
+
     fn save_package(&mut self) {
         let mut list = bots();
         let Some(b) = list.iter_mut().find(|b| b.name == self.selected_bot) else {
@@ -892,6 +1001,15 @@ impl McprsApp {
                     self.conn_tests.clear();
                     self.preset_report.clear();
                     self.daemon_text = crate::daemon_status(&self.selected_bot.clone());
+                    // Picking an existing bot from the wizard means "open
+                    // it", not "keep building" — land on its package page.
+                    if self.screen == Screen::Setup {
+                        self.screen = Screen::Overview;
+                        self.status = format!(
+                            "Opened {} — what it does, ready-to-run routines, always-on and delete are on this page.",
+                            self.bot().map(|b| b.title()).unwrap_or_default()
+                        );
+                    }
                 }
                 if ui
                     .small_button("🤖 New bot")
@@ -1128,6 +1246,97 @@ impl McprsApp {
                         });
                     });
                 });
+            // Ready-to-run card: opening an existing bot lands here — what
+            // it does, routines ready to run now, auto-run (always-on),
+            // pause/resume, delete — without hunting through the form.
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let what = if !bot.prompt.trim().is_empty() {
+                    bot.prompt.trim().to_string()
+                } else if !bot.tagline.trim().is_empty() {
+                    bot.tagline.trim().to_string()
+                } else if !bot.daily_focus.trim().is_empty() {
+                    bot.daily_focus.trim().to_string()
+                } else {
+                    "No system prompt yet — set one in the package form below.".to_string()
+                };
+                ui.label(RichText::new(format!(
+                    "What it does: {}",
+                    what.chars().take(180).collect::<String>()
+                )).strong());
+                let last_map: HashMap<String, u64> = load("daemon_state.json");
+                let now_dt = engine::now_local();
+                let due_n = self
+                    .routines
+                    .iter()
+                    .filter(|r| {
+                        r.enabled
+                            && crate::routine_approved(r)
+                            && engine::is_due(
+                                r,
+                                last_map.get(&r.name).and_then(|e| {
+                                    chrono::TimeZone::timestamp_opt(
+                                        &chrono::Local,
+                                        *e as i64,
+                                        0,
+                                    )
+                                    .single()
+                                }),
+                                now_dt,
+                            )
+                    })
+                    .count();
+                let daemon_on = self.daemon_text.contains("\"PID\"");
+                ui.horizontal(|ui| {
+                    let run_label = if due_n > 0 {
+                        format!("▶ Run due routines now ({due_n} due)")
+                    } else {
+                        "▶ Run due routines now (none due)".to_string()
+                    };
+                    if ui
+                        .add_enabled(
+                            due_n > 0,
+                            egui::Button::new(RichText::new(run_label).strong()),
+                        )
+                        .clicked()
+                    {
+                        self.spawn_run_due_routines();
+                    }
+                    if ui
+                        .button(if daemon_on {
+                            "🗓 Always-on ● on"
+                        } else {
+                            "🗓 Always-on ○ off"
+                        })
+                        .clicked()
+                    {
+                        self.screen = Screen::AlwaysOn;
+                    }
+                    if ui
+                        .button(if bot.enabled {
+                            "⏸ Pause bot"
+                        } else {
+                            "▶ Resume bot"
+                        })
+                        .clicked()
+                    {
+                        self.toggle_selected_bot_enabled();
+                    }
+                    if ui
+                        .button(if self.bot_delete_confirm {
+                            "⚠ Sure — delete this bot + its routines?"
+                        } else {
+                            "🗑 Delete bot…"
+                        })
+                        .clicked()
+                    {
+                        if self.bot_delete_confirm {
+                            self.delete_selected_bot();
+                        } else {
+                            self.bot_delete_confirm = true;
+                        }
+                    }
+                });
+            });
             ui.add_space(10.0);
             ui.heading("Bot package — identity & color");
             ui.horizontal(|ui| {
@@ -1235,35 +1444,14 @@ impl McprsApp {
                 }
                 let paused = !bot.enabled;
                 if ui.button(if paused { "▶ Resume bot (daemon may work)" } else { "⏸ Pause bot (daemon stands down)" }).clicked() {
-                    let mut list = bots();
-                    if let Some(b) = list.iter_mut().find(|b| b.name == self.selected_bot) {
-                        b.enabled = paused;
-                        let _ = save("bots.json", &list);
-                        self.reload_bots();
-                        self.status = if paused { "Bot resumed.".into() } else { "Bot paused — daemon will skip its routines.".into() };
-                    }
+                    self.toggle_selected_bot_enabled();
                 }
             });
 
             ui.horizontal(|ui| {
                 if ui.button(if self.bot_delete_confirm { "⚠ Sure — delete this bot + its routines?" } else { "Delete bot…" }).clicked() {
                     if self.bot_delete_confirm {
-                        let name = self.selected_bot.clone();
-                        let mut list = bots();
-                        list.retain(|b| b.name != name);
-                        let _ = save("bots.json", &list);
-                        let mut all_routines: Vec<Routine> = load("routines.json");
-                        all_routines.retain(|r| r.bot != name);
-                        let _ = save("routines.json", &all_routines);
-                        self.selected_bot = list.first().map(|b| b.name.clone()).unwrap_or_default();
-                        self.bot_delete_confirm = false;
-                        self.selected_routine.clear();
-                        self.selected_task.clear();
-                        self.reload_bots();
-                        self.sync_package_editors();
-                        self.reload_tasks();
-                        self.reload_routines();
-                        self.status = format!("Bot {name} deleted (with its routines).");
+                        self.delete_selected_bot();
                     } else {
                         self.bot_delete_confirm = true;
                     }
@@ -3660,6 +3848,14 @@ impl McprsApp {
                                     self.reload_tasks();
                                     self.reload_routines();
                                     self.daemon_text = crate::daemon_status(&self.selected_bot.clone());
+                                    // Existing bot picked in the builder:
+                                    // open it (package / ready-to-run page),
+                                    // don't stay on the create-a-bot step.
+                                    self.screen = Screen::Overview;
+                                    self.status = format!(
+                                        "Opened {} — what it does, ready-to-run routines, always-on and delete are on this page.",
+                                        self.bot().map(|b| b.title()).unwrap_or_default()
+                                    );
                                 }
                             }
                         });
