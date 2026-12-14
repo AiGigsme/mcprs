@@ -48,7 +48,7 @@ enum JobMsg {
     SiteAnalyzed(String, Option<SiteDraft>),
     SiteResearched(String, Option<String>, Option<String>, String),
     PresetVerified(String),
-    LoginDone(String),
+    LoginDone(String, String, String),
     TaskDone(String),
     SongPlay(String),
     Progress(String),
@@ -111,6 +111,7 @@ pub struct McprsApp {
     conn_delete_confirm: String,
     pending_preset: String,
     preset_report: String,
+    wiz_remove_confirm: String,
     last_screen: Screen,
     bot_delete_confirm: bool,
     models_checked: bool,
@@ -281,6 +282,7 @@ impl McprsApp {
             conn_delete_confirm: String::new(),
             pending_preset: String::new(),
             preset_report: String::new(),
+            wiz_remove_confirm: String::new(),
             last_screen: Screen::Overview,
             bot_delete_confirm: false,
             models_checked: false,
@@ -642,11 +644,19 @@ impl McprsApp {
                 }
             }
             JobMsg::PresetVerified(text) => {
+                self.reload_bots();
                 self.status = first_line(&text);
                 self.preset_report = text;
             }
-            JobMsg::LoginDone(text) => {
-                self.status = text;
+            JobMsg::LoginDone(bot_name, conn_name, text) => {
+                self.reload_bots();
+                self.status = text.clone();
+                if !text.starts_with("Sign-in failed") {
+                    // Acknowledge + immediately verify the tool list, so
+                    // Step 3's chip can go green on its own. Previously a
+                    // successful browser sign-in changed nothing on screen.
+                    self.spawn_preset_verify(bot_name, conn_name, true);
+                }
             }
             JobMsg::TaskDone(text) => {
                 self.reload_tasks();
@@ -1712,7 +1722,7 @@ impl McprsApp {
                             let cenv = conn.client_secret_env.clone();
                             if ui.button("Sign in / re-sign-in").clicked() {
                                 self.spawn("Waiting for browser sign-in…", move || {
-                                    JobMsg::LoginDone(oauth::login_full(&home(), &bname2, &cname2, &url, if cid.is_empty() { None } else { Some(&cid) }, if cenv.is_empty() { None } else { Some(&cenv) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
+                                    JobMsg::LoginDone(bname2.clone(), cname2.clone(), oauth::login_full(&home(), &bname2, &cname2, &url, if cid.is_empty() { None } else { Some(&cid) }, if cenv.is_empty() { None } else { Some(&cenv) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
                                 });
                             }
                         }
@@ -1747,7 +1757,7 @@ impl McprsApp {
                             self.status = format!("Editing {} — change the form below, then Save changes.", conn.name);
                         }
                         let cname_del = conn.name.clone();
-                        if ui.button(if self.conn_delete_confirm == cname_del { "⚠ Sure — delete?" } else { "Delete" }).clicked() {
+                        if ui.button(if self.conn_delete_confirm == cname_del { "⚠ Sure — delete?" } else { "✕ Delete" }).clicked() {
                             if self.conn_delete_confirm == cname_del {
                                 let mut list = bots();
                                 if let Some(b) = list.iter_mut().find(|b| b.name == self.selected_bot) {
@@ -1824,7 +1834,7 @@ impl McprsApp {
                                         self.pending_preset.clear();
                                         self.preset_report.clear();
                                         self.reload_bots();
-                                        self.spawn_preset_verify(bot_name.clone(), pid.clone());
+                                        self.spawn_preset_verify(bot_name.clone(), pid.clone(), false);
                                     }
                                     Err(e) => self.error = e,
                                 }
@@ -3246,6 +3256,29 @@ impl McprsApp {
         });
     }
 
+    fn remove_connection(&mut self, bot_name: &str, conn_name: &str) {
+        let mut list = bots();
+        if let Some(b) = list.iter_mut().find(|b| b.name == bot_name) {
+            b.connections.retain(|c| c.name != conn_name);
+        }
+        match save("bots.json", &list) {
+            Ok(()) => {
+                if self.editing_conn == conn_name {
+                    self.editing_conn.clear();
+                }
+                if self.wiz_remove_confirm == conn_name {
+                    self.wiz_remove_confirm.clear();
+                }
+                self.preset_report.clear();
+                self.reload_bots();
+                self.status = format!(
+                    "Removed {conn_name} from {bot_name} — its tools left this bot's pool. Re-add anytime from the presets."
+                );
+            }
+            Err(e) => self.error = e,
+        }
+    }
+
     fn spawn_site_research(&mut self) {
         let name = self.site_name.clone();
         let docs = self.site_docs.clone();
@@ -3305,7 +3338,7 @@ impl McprsApp {
     /// After a preset is added: connect for real and list its tools now, so
     /// "click a preset" ends with a verified tool list (dated today) — or a
     /// plain explanation of the one thing still needed (sign-in / env vars).
-    fn spawn_preset_verify(&mut self, bot_name: String, conn_name: String) {
+    fn spawn_preset_verify(&mut self, bot_name: String, conn_name: String, after_signin: bool) {
         self.preset_report =
             format!("⏳ Verifying {conn_name} on {bot_name}: connecting and listing tools…");
         self.status = format!("✓ {conn_name} added to {bot_name} — verifying its tool list…");
@@ -3358,7 +3391,12 @@ impl McprsApp {
                         })
                         .unwrap_or_else(|| "Press Test on its card to retry.".to_string());
                     JobMsg::PresetVerified(format!(
-                        "⚠ Added {conn_name} to {bot_name} — endpoint loaded, but the tool list could not be verified yet: {e}\n{guidance}"
+                        "{} {conn_name} to {bot_name} — but the tool list could not be verified yet: {e}\n{guidance}",
+                        if after_signin {
+                            "⚠ Signed in"
+                        } else {
+                            "⚠ Added"
+                        }
                     ))
                 }
             }
@@ -3476,7 +3514,25 @@ impl McprsApp {
             })
             .unwrap_or(false);
         let task_done = self.tasks_vec.iter().any(|t| t.status == "done");
-        let done_flags = [bot_done, model_done, conn_done, false, task_done, true];
+        // Sign-in is done when nothing needs it, or any OAuth sub-bot holds a token.
+        let signin_done = self
+            .bot()
+            .map(|b| {
+                let oauth: Vec<_> = b.connections.iter().filter(|c| c.auth == "oauth").collect();
+                oauth.is_empty()
+                    || oauth
+                        .iter()
+                        .any(|c| oauth::storage_status(&home(), &b.name, &c.name) != "none held")
+            })
+            .unwrap_or(false);
+        let done_flags = [
+            bot_done,
+            model_done,
+            conn_done,
+            signin_done,
+            task_done,
+            bot_done && model_done && conn_done,
+        ];
         let step_titles = [
             "Your new bot",
             "Model",
@@ -3485,7 +3541,10 @@ impl McprsApp {
             "First task",
             "Finish",
         ];
-        ScrollArea::vertical().show(ui, |ui| {
+        // Sticky header (step chips) + sticky bottom nav: Back/Next are
+        // always visible. Previously they sat at the bottom of the scroll
+        // content — invisible on long steps (Step 3).
+        egui::Panel::top("wiz_head").show(ui, |ui| {
             ui.heading("🤖 Build a bot — step by step");
             ui.label("This is the front door: create a standalone bot, connect ONE thing to it, sign in, test it, draft a first task. The new bot gets only what you add here — your other bots stay untouched. You can leave and come back anytime; progress is computed live.");
             ui.horizontal_wrapped(|ui| {
@@ -3508,7 +3567,35 @@ impl McprsApp {
                     }
                 }
             });
-            ui.separator();
+        });
+        egui::Panel::bottom("wiz_nav").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if self.setup_step > 0 && ui.button("◀ Back").clicked() {
+                    self.setup_step -= 1;
+                }
+                if self.setup_step == 3 && ui.button("Skip sign-in →").clicked() {
+                    self.setup_step = 4;
+                }
+                if self.setup_step < 5 && ui.button(RichText::new("Next ▶").strong()).clicked() {
+                    if self.setup_step == 0 && !bot_done {
+                        self.error = "Create or pick a bot first.".into();
+                    } else {
+                        self.setup_step += 1;
+                    }
+                }
+                ui.label(
+                    RichText::new(format!("Step {} of 6", self.setup_step + 1))
+                        .small()
+                        .color(Color32::from_rgb(145, 155, 175)),
+                );
+                ui.label(
+                    RichText::new("· steps are clickable above")
+                        .small()
+                        .color(Color32::from_rgb(145, 155, 175)),
+                );
+            });
+        });
+        ScrollArea::vertical().show(ui, |ui| {
             match self.setup_step {
                 0 => {
                     ui.label(RichText::new("Step 1 — Create your new standalone bot").strong().size(16.0));
@@ -3677,6 +3764,7 @@ impl McprsApp {
                                         self.spawn_preset_verify(
                                             self.selected_bot.clone(),
                                             "cofi".into(),
+                                            false,
                                         );
                                     } else {
                                         self.status = "cofi is already connected.".into();
@@ -3703,6 +3791,7 @@ impl McprsApp {
                                         self.spawn_preset_verify(
                                             self.selected_bot.clone(),
                                             pid.clone(),
+                                            false,
                                         );
                                     }
                                     Err(e) => self.error = e,
@@ -3760,26 +3849,71 @@ impl McprsApp {
                     }
                     if let Some(bot) = self.bot().cloned() {
                         ui.separator();
-                        ui.label("Connections on this bot — press Test to cache its tools (that completes this step):");
+                        ui.label(RichText::new("Sub-bots on this bot — one per connection. Each does its own job; Ask and routines use each sub-bot's tools.").strong());
+                        ui.label("Walk through each one: read what it's for, sign in / set its env vars if needed, press Test to verify its tools. ✕ Remove detaches it from this bot only.");
                         for conn in &bot.connections {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&conn.name).strong());
-                                ui.label(format!("{} · {}", conn.kind, if conn.auth.is_empty() { "no login" } else { &conn.auth }));
+                            let cname = conn.name.clone();
+                            let bname = bot.name.clone();
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("🧩 {} — sub-bot", conn.name)).strong());
+                                    ui.label(format!("{} · {}", conn.kind, if conn.auth.is_empty() { "no login" } else { &conn.auth }));
+                                    if conn.tool_cache.as_ref().map(|c| crate::tool_cache_is_stale(&c.fetched_at)).unwrap_or(false) {
+                                        ui.label(RichText::new("⚠ tool list stale — press Test").color(Color32::from_rgb(232, 180, 90)).strong());
+                                    }
+                                });
+                                ui.label(conn_role_line(conn));
+                                ui.label(RichText::new(conn_status_line(conn)).strong());
                                 if let Some(cache) = &conn.tool_cache {
-                                    ui.label(RichText::new(format!("✓ {} tools cached · {}", cache.tools.len(), crate::tool_cache_age_note(&cache.fetched_at))).small().color(if crate::tool_cache_is_stale(&cache.fetched_at) { Color32::from_rgb(232, 180, 90) } else { Color32::from_rgb(120, 220, 150) }));
+                                    let names: Vec<String> = cache.tools.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())).take(8).collect();
+                                    if !names.is_empty() {
+                                        ui.label(RichText::new(format!("Tools: {}…", names.join(", "))).small());
+                                    }
                                 }
-                                let bname = bot.name.clone();
-                                let cname = conn.name.clone();
-                                if ui.button("Test").clicked() {
-                                    self.spawn("Testing connection…", move || {
-                                        let res = match crate::refresh_tool_cache(&bname, &cname) {
-                                            Ok(n) => format!("ok — {n} tool(s) cached"),
-                                            Err(e) => format!("FAILED: {e}"),
-                                        };
-                                        JobMsg::TestConn(cname, res)
-                                    });
+                                if !conn.env_names.is_empty() {
+                                    ui.label(RichText::new(format!("Env vars it needs: {}", conn.env_names.join(", "))).small());
                                 }
+                                if conn.auth == "oauth" {
+                                    ui.label(RichText::new(format!("Sign-in: {}", oauth::storage_status(&home(), &bname, &cname))).small());
+                                }
+                                ui.horizontal(|ui| {
+                                    let b2 = bname.clone();
+                                    let c2 = cname.clone();
+                                    if ui.button("Test").clicked() {
+                                        self.spawn("Testing connection…", move || {
+                                            let res = match crate::refresh_tool_cache(&b2, &c2) {
+                                                Ok(n) => format!("ok — {n} tool(s) cached"),
+                                                Err(e) => format!("FAILED: {e}"),
+                                            };
+                                            JobMsg::TestConn(c2, res)
+                                        });
+                                    }
+                                    if conn.auth == "oauth" {
+                                        let b3 = bname.clone();
+                                        let c3 = cname.clone();
+                                        let url = conn.url.clone().unwrap_or_default();
+                                        let cid = conn.client_id.clone();
+                                        let cenv = conn.client_secret_env.clone();
+                                        if ui.button("Sign in / re-sign-in").clicked() {
+                                            self.spawn("Waiting for browser sign-in…", move || {
+                                                JobMsg::LoginDone(b3.clone(), c3.clone(), oauth::login_full(&home(), &b3, &c3, &url, if cid.is_empty() { None } else { Some(&cid) }, if cenv.is_empty() { None } else { Some(&cenv) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
+                                            });
+                                        }
+                                    }
+                                    let confirming = self.wiz_remove_confirm == cname;
+                                    if ui.button(if confirming { format!("⚠ Sure — remove {cname}?") } else { format!("✕ Remove {cname}") }).clicked() {
+                                        if confirming {
+                                            self.remove_connection(&bname.clone(), &cname.clone());
+                                        } else {
+                                            self.wiz_remove_confirm = cname.clone();
+                                        }
+                                    }
+                                    if confirming && ui.button("Keep it").clicked() {
+                                        self.wiz_remove_confirm.clear();
+                                    }
+                                });
                             });
+                            ui.add_space(4.0);
                         }
                     }
                 }
@@ -3794,6 +3928,9 @@ impl McprsApp {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(&conn.name).strong());
                                     ui.label(RichText::new(oauth::storage_status(&home(), &bot.name, &conn.name)).small());
+                                    if let Some(cache) = &conn.tool_cache {
+                                        ui.label(RichText::new(format!("✓ {} tools verified · {}", cache.tools.len(), crate::tool_cache_age_note(&cache.fetched_at))).small().color(if crate::tool_cache_is_stale(&cache.fetched_at) { Color32::from_rgb(232, 180, 90) } else { Color32::from_rgb(120, 220, 150) }));
+                                    }
                                     let bname = bot.name.clone();
                                     let cname = conn.name.clone();
                                     let url = conn.url.clone().unwrap_or_default();
@@ -3801,7 +3938,7 @@ impl McprsApp {
                                     let cenv = conn.client_secret_env.clone();
                                     if ui.button("Sign in / re-sign-in").clicked() {
                                         self.spawn("Waiting for browser sign-in…", move || {
-                                            JobMsg::LoginDone(oauth::login_full(&home(), &bname, &cname, &url, if cid.is_empty() { None } else { Some(&cid) }, if cenv.is_empty() { None } else { Some(&cenv) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
+                                            JobMsg::LoginDone(bname.clone(), cname.clone(), oauth::login_full(&home(), &bname, &cname, &url, if cid.is_empty() { None } else { Some(&cid) }, if cenv.is_empty() { None } else { Some(&cenv) }).unwrap_or_else(|e| format!("Sign-in failed: {e}")))
                                         });
                                     }
                                 });
@@ -3865,6 +4002,20 @@ impl McprsApp {
                             ui.label(RichText::new(panel).small().color(Color32::from_rgb(145, 155, 175)));
                         });
                     }
+                    if let Some(b) = self.bot().cloned() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("Sub-bots on {} ({}):", b.title(), b.name)).strong());
+                        if b.connections.is_empty() {
+                            ui.label("None yet — Step 3 adds one.");
+                        }
+                        for conn in &b.connections {
+                            ui.label(format!(
+                                "🧩 {} — {}",
+                                conn.name,
+                                conn_status_line(conn)
+                            ));
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("🗓 Turn on always-on (daemon)").clicked() && !self.selected_bot.is_empty() {
@@ -3880,25 +4031,6 @@ impl McprsApp {
                     ui.label("Always-on runs approved routines from a macOS LaunchAgent, even with MCPrs closed. Nothing runs while the Mac sleeps.");
                 }
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if self.setup_step > 0 && ui.button("◀ Back").clicked() {
-                    self.setup_step -= 1;
-                }
-                if self.setup_step == 3 && ui.button("Skip sign-in →").clicked() {
-                    self.setup_step = 4;
-                }
-                if self.setup_step < 5
-                    && ui.button(RichText::new("Next ▶").strong()).clicked()
-                {
-                    if self.setup_step == 0 && !bot_done {
-                        self.error = "Create or pick a bot first.".into();
-                    } else {
-                        self.setup_step += 1;
-                    }
-                }
-                ui.label(RichText::new(format!("Step {} of 6", self.setup_step + 1)).small().color(Color32::from_rgb(145, 155, 175)));
-            });
         });
     }
 
@@ -4349,6 +4481,40 @@ fn render_md(ui: &mut egui::Ui, md: &str, accent: Color32) {
             continue;
         }
         ui.horizontal_wrapped(|ui| add_inline(ui, t));
+    }
+}
+
+/// What a connection (a bot's sub-bot) is for, in one line.
+fn conn_role_line(conn: &Conn) -> String {
+    if conn.name == "cofi" {
+        return "Built-in: your local notes (kb), web search/read, and asking the model. No account.".into();
+    }
+    if let Some(p) = crate::presets::find(&conn.name) {
+        return p.notes.chars().take(200).collect();
+    }
+    if let Some(d) = &conn.docs_url {
+        return format!("Docs: {d}");
+    }
+    "A tool server this bot can call in Ask and routines after Test.".into()
+}
+
+/// One-line verified/pending state for a sub-bot.
+fn conn_status_line(conn: &Conn) -> String {
+    if let Some(cache) = &conn.tool_cache {
+        format!(
+            "✓ tools verified — {} tools · {}",
+            cache.tools.len(),
+            crate::tool_cache_age_note(&cache.fetched_at)
+        )
+    } else if conn.auth == "oauth" {
+        "○ added, endpoint loaded — needs sign-in (Step 4), then Test".into()
+    } else if !conn.env_names.is_empty() {
+        format!(
+            "○ added — needs env vars {}, then Test",
+            conn.env_names.join(", ")
+        )
+    } else {
+        "○ added — press Test to list its tools".into()
     }
 }
 
