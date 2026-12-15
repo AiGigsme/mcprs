@@ -10,7 +10,7 @@ no Python needed. (Folder and legacy binary keep the old
 
 ## Download (macOS)
 
-Signed + notarized build: **[MCPrs-1.2.0.zip](https://github.com/AiGigsme/mcprs/releases)** —
+Signed + notarized build: **[MCPrs-1.7.0.zip](https://github.com/AiGigsme/mcprs/releases)** —
 download, unzip, move `MCPrs.app` to Applications, open. No Gatekeeper
 warnings. Other platforms: build from source below.
 
